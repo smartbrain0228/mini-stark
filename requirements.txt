@@ -1,0 +1,36 @@
+# Binance
+binance-connector
+
+# Telegram
+python-telegram-bot
+
+# Supabase
+supabase
+
+# Variables d'environnement
+python-dotenv
+
+# WebSocket
+websockets
+
+# Analyse de données
+pandas
+numpy
+
+# Requêtes HTTP
+requests
+httpx>=0.27.0,<0.29.0
+
+# Dates et fuseaux horaires
+python-dateutil
+pytz
+
+# Journalisation avancée
+loguru
+
+#connection de binance future
+binance-futures-connector
+
+# API REST (Lot E6)
+fastapi
+uvicorn

@@ -1,0 +1,821 @@
+from __future__ import annotations
+
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+)
+
+from config.assets import ASSETS
+from config.capital_profiles import CAPITAL_PROFILES
+from config.leverage_profiles import LEVERAGE_PROFILES
+from config.mode import MODE_PROFILES
+from config.risk_profiles import (
+    RISK_PROFILES,
+    RiskType,
+    get_fixed_profiles,
+    get_percentage_profiles,
+)
+from config.strategies import STRATEGIES
+from config.timeframe_profiles import (
+    MONITOR_TIMEFRAMES,
+    TIMEFRAME_PROFILES,
+)
+from config.trading_mode import TradingEnvironment
+from core.slot_registry import DEMO_SLOTS, LIVE_SLOTS, PAPER_SLOTS
+
+
+class TelegramMenus:
+    """
+    Menus et claviers du bot Telegram.
+    """
+
+    @staticmethod
+    def main_menu() -> ReplyKeyboardMarkup:
+        """
+        Menu principal permanent (ReplyKeyboardMarkup).
+        """
+        keyboard = [
+            [
+                "▶ Start",
+                "⏹ Stop",
+            ],
+            [
+                "📊 Status",
+                "📈 Positions",
+            ],
+            [
+                "💰 Trades",
+                "📡 Signals",
+            ],
+            [
+                "⚙ Config",
+                "💰 Capital",
+            ],
+            [
+                "📉 PnL",
+                "🛠 Admin",
+            ],
+            [
+                "❓ Help",
+            ],
+        ]
+
+        return ReplyKeyboardMarkup(
+            keyboard,
+            resize_keyboard=True,
+            one_time_keyboard=False,
+        )
+
+    @staticmethod
+    def slots_menu() -> InlineKeyboardMarkup:
+        """
+        Menu de sélection des 15 slots (DEMO et LIVE).
+        """
+        buttons: list[list[InlineKeyboardButton]] = []
+
+        # DEMO Slots Header & Rows (2 par ligne)
+        demo_row: list[InlineKeyboardButton] = []
+        for i, slot in enumerate(DEMO_SLOTS, 1):
+            demo_row.append(
+                InlineKeyboardButton(
+                    f"🧪 {slot.slot_id}",
+                    callback_data=f"cfg_slot:{slot.slot_id}",
+                )
+            )
+            if len(demo_row) == 2:
+                buttons.append(demo_row)
+                demo_row = []
+        if demo_row:
+            buttons.append(demo_row)
+
+        # LIVE Slots (Séparateur & 2 par ligne)
+        live_row: list[InlineKeyboardButton] = []
+        for slot in LIVE_SLOTS:
+            live_row.append(
+                InlineKeyboardButton(
+                    f"🔴 {slot.slot_id} (LIVE)",
+                    callback_data=f"cfg_slot:{slot.slot_id}",
+                )
+            )
+            if len(live_row) == 2:
+                buttons.append(live_row)
+                live_row = []
+        if live_row:
+            buttons.append(live_row)
+
+        # PAPER Slots (2 par ligne)
+        paper_row: list[InlineKeyboardButton] = []
+        for slot in PAPER_SLOTS:
+            paper_row.append(
+                InlineKeyboardButton(
+                    f"📝 {slot.slot_id} (PAPER)",
+                    callback_data=f"cfg_slot:{slot.slot_id}",
+                )
+            )
+            if len(paper_row) == 2:
+                buttons.append(paper_row)
+                paper_row = []
+        if paper_row:
+            buttons.append(paper_row)
+
+        buttons.append([
+            InlineKeyboardButton("📋 Slots configurés", callback_data="cfg_configured_slots"),
+            InlineKeyboardButton("📡 État des flux", callback_data="cfg_streams_status"),
+        ])
+        buttons.append([
+            InlineKeyboardButton("🔄 Rafraîchir", callback_data="cfg_list"),
+        ])
+
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def market_streams_menu() -> InlineKeyboardMarkup:
+        """
+        Clavier pour la vue d'état des flux marché (Spot / Futures).
+        """
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🔄 Actualiser", callback_data="cfg_streams_status"),
+                InlineKeyboardButton("🔙 Retour", callback_data="cfg_list"),
+            ]
+        ])
+
+    @staticmethod
+    def configured_slots_menu(configured_slots: list[Slot]) -> InlineKeyboardMarkup:
+        """
+        Clavier pour la vue des slots configurés.
+        Chaque slot configuré possède un bouton cliquable ouvrant directement sa vue de détail.
+        """
+        buttons: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+
+        for slot in configured_slots:
+            num = slot.slot_id.split("-")[-1]
+            tag = "🔴" if slot.trading_mode == TradingEnvironment.LIVE else "🧪"
+            row.append(
+                InlineKeyboardButton(
+                    f"{num} • {slot.slot_id} {tag}",
+                    callback_data=f"cfg_slot:{slot.slot_id}",
+                )
+            )
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+
+        buttons.append([
+            InlineKeyboardButton("🔄 Actualiser", callback_data="cfg_configured_slots"),
+            InlineKeyboardButton("🔙 Retour", callback_data="cfg_list"),
+        ])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def slot_details_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """
+        Clavier d'actions pour un slot spécifique.
+        """
+        keyboard = [
+            [
+                InlineKeyboardButton("🪙 Actif", callback_data=f"cfg_edit:{slot_id}:asset"),
+                InlineKeyboardButton("🧠 Stratégie", callback_data=f"cfg_edit:{slot_id}:strategy"),
+            ],
+            [
+                InlineKeyboardButton("⏱️ Timeframe Strat.", callback_data=f"cfg_edit:{slot_id}:strat_tf"),
+                InlineKeyboardButton("⚙️ Mode (Auto/Man)", callback_data=f"cfg_edit:{slot_id}:mode"),
+            ],
+            [
+                InlineKeyboardButton("💰 Capital Max", callback_data=f"cfg_edit:{slot_id}:capital"),
+                InlineKeyboardButton("🎯 Type Risque", callback_data=f"cfg_edit:{slot_id}:risk_type"),
+            ],
+            [
+                InlineKeyboardButton("📊 Risque Max", callback_data=f"cfg_edit:{slot_id}:risk_val"),
+                InlineKeyboardButton("⚡ Levier Max", callback_data=f"cfg_edit:{slot_id}:leverage"),
+            ],
+            [
+                InlineKeyboardButton("🛡️ Toggle Dynamic SL", callback_data=f"cfg_toggle:{slot_id}:dsl"),
+                InlineKeyboardButton("🎯 Toggle Dynamic TP", callback_data=f"cfg_toggle:{slot_id}:dtp"),
+            ],
+            [
+                InlineKeyboardButton("⏱️ SL Monitor TF", callback_data=f"cfg_edit:{slot_id}:sl_tf"),
+                InlineKeyboardButton("⏱️ TP Monitor TF", callback_data=f"cfg_edit:{slot_id}:tp_tf"),
+            ],
+            [
+                InlineKeyboardButton("🔢 Positions Max", callback_data=f"cfg_edit:{slot_id}:max_pos"),
+                InlineKeyboardButton("🎯 Trades Max", callback_data=f"cfg_edit:{slot_id}:max_trades"),
+            ],
+            [
+                InlineKeyboardButton("🔄 Actualiser", callback_data=f"cfg_slot:{slot_id}"),
+                InlineKeyboardButton("🔙 Liste des Slots", callback_data="cfg_list"),
+            ],
+            [
+                InlineKeyboardButton("🎯 Fiche du Slot (Contrôles)", callback_data=f"dash_slot:{slot_id}"),
+            ],
+        ]
+        return InlineKeyboardMarkup(keyboard)
+
+    @staticmethod
+    def assets_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix d'actif."""
+        buttons: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+        for asset in ASSETS:
+            row.append(
+                InlineKeyboardButton(
+                    f"{asset.symbol}",
+                    callback_data=f"cfg_set:{slot_id}:asset:{asset.symbol}",
+                )
+            )
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        buttons.append([InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}")])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def strategies_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix de stratégie."""
+        buttons: list[list[InlineKeyboardButton]] = []
+        for strat in STRATEGIES:
+            buttons.append([
+                InlineKeyboardButton(
+                    f"🧠 {strat.name} ({strat.description})",
+                    callback_data=f"cfg_set:{slot_id}:strategy:{strat.code}",
+                )
+            ])
+        buttons.append([InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}")])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def strategy_timeframes_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix de profil dual-frame HTF/LTF pour la stratégie."""
+        buttons: list[list[InlineKeyboardButton]] = []
+        for tf in TIMEFRAME_PROFILES:
+            buttons.append([
+                InlineKeyboardButton(
+                    f"⏱️ {tf.name} [HTF:{tf.htf.upper()} / LTF:{tf.ltf.upper()}]",
+                    callback_data=f"cfg_set:{slot_id}:strat_tf:{tf.id}",
+                )
+            ])
+        buttons.append([InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}")])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def monitor_timeframes_choices_menu(slot_id: str, field: str) -> InlineKeyboardMarkup:
+        """Choix de timeframe unitaire pour Dynamic SL Monitor ou Dynamic TP Monitor."""
+        buttons: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+        for tf in MONITOR_TIMEFRAMES:
+            row.append(
+                InlineKeyboardButton(
+                    f"⏱️ {tf.upper()}",
+                    callback_data=f"cfg_set:{slot_id}:{field}:{tf}",
+                )
+            )
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+
+        if field == "sl_tf":
+            buttons.append([
+                InlineKeyboardButton("✏️ Valeur personnalisée", callback_data=f"cfg_prompt:{slot_id}:sl_tf")
+            ])
+
+        buttons.append([
+            InlineKeyboardButton(
+                "❌ Aucun / Désactivé (None)",
+                callback_data=f"cfg_set:{slot_id}:{field}:none",
+            )
+        ])
+        buttons.append([InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}")])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def timeframes_choices_menu(slot_id: str, field: str) -> InlineKeyboardMarkup:
+        """Méthode de compatibilité : aiguille selon le champ demandé."""
+        if field == "strat_tf":
+            return TelegramMenus.strategy_timeframes_choices_menu(slot_id)
+        return TelegramMenus.monitor_timeframes_choices_menu(slot_id, field)
+
+
+    @staticmethod
+    def modes_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix du mode AUTO / MANUAL."""
+        buttons: list[list[InlineKeyboardButton]] = []
+        for m in MODE_PROFILES:
+            buttons.append([
+                InlineKeyboardButton(
+                    f"⚙️ {m.name} - {m.description}",
+                    callback_data=f"cfg_set:{slot_id}:mode:{m.mode.value}",
+                )
+            ])
+        buttons.append([InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}")])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def capital_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix du capital max alloué."""
+        buttons: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+        for cap in CAPITAL_PROFILES:
+            if cap.custom:
+                continue
+            row.append(
+                InlineKeyboardButton(
+                    f"{cap.label}",
+                    callback_data=f"cfg_set:{slot_id}:capital:{cap.value}",
+                )
+            )
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        buttons.append([
+            InlineKeyboardButton("✏️ Valeur personnalisée", callback_data=f"cfg_prompt:{slot_id}:capital")
+        ])
+        buttons.append([InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}")])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def risk_type_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix du type de risque (Fixed vs Percentage)."""
+        buttons = [
+            [
+                InlineKeyboardButton("💵 FIXED (Montant fixe USDT)", callback_data=f"cfg_set:{slot_id}:risk_type:fixed"),
+            ],
+            [
+                InlineKeyboardButton("📊 PERCENTAGE (% du Capital)", callback_data=f"cfg_set:{slot_id}:risk_type:percentage"),
+            ],
+            [
+                InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}"),
+            ],
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def risk_max_choices_menu(slot_id: str, risk_type: RiskType) -> InlineKeyboardMarkup:
+        """Choix du montant de risque max selon le type."""
+        buttons: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+        profiles = get_fixed_profiles() if risk_type == RiskType.FIXED else get_percentage_profiles()
+        for r in profiles:
+            if r.custom:
+                continue
+            row.append(
+                InlineKeyboardButton(
+                    f"{r.label}",
+                    callback_data=f"cfg_set:{slot_id}:risk_val:{r.value}",
+                )
+            )
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        buttons.append([
+            InlineKeyboardButton("✏️ Valeur personnalisée", callback_data=f"cfg_prompt:{slot_id}:risk_val")
+        ])
+        buttons.append([InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}")])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def leverage_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix du levier max."""
+        buttons: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+        for lev in LEVERAGE_PROFILES:
+            if lev.custom:
+                continue
+            row.append(
+                InlineKeyboardButton(
+                    f"{lev.label}",
+                    callback_data=f"cfg_set:{slot_id}:leverage:{lev.value}",
+                )
+            )
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        buttons.append([
+            InlineKeyboardButton("✏️ Valeur personnalisée", callback_data=f"cfg_prompt:{slot_id}:leverage")
+        ])
+        buttons.append([InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}")])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def max_positions_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix du nombre max de positions simultanées."""
+        buttons = [
+            [
+                InlineKeyboardButton("1 position", callback_data=f"cfg_set:{slot_id}:max_pos:1"),
+                InlineKeyboardButton("2 positions", callback_data=f"cfg_set:{slot_id}:max_pos:2"),
+                InlineKeyboardButton("3 positions", callback_data=f"cfg_set:{slot_id}:max_pos:3"),
+            ],
+            [
+                InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}"),
+            ],
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def max_trades_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix du quota max de trades cumulés pour un slot."""
+        buttons = [
+            [
+                InlineKeyboardButton("∞ Illimité", callback_data=f"cfg_set:{slot_id}:max_trades:none"),
+                InlineKeyboardButton("1 trade", callback_data=f"cfg_set:{slot_id}:max_trades:1"),
+                InlineKeyboardButton("3 trades", callback_data=f"cfg_set:{slot_id}:max_trades:3"),
+            ],
+            [
+                InlineKeyboardButton("5 trades", callback_data=f"cfg_set:{slot_id}:max_trades:5"),
+                InlineKeyboardButton("10 trades", callback_data=f"cfg_set:{slot_id}:max_trades:10"),
+                InlineKeyboardButton("20 trades", callback_data=f"cfg_set:{slot_id}:max_trades:20"),
+            ],
+            [
+                InlineKeyboardButton("50 trades", callback_data=f"cfg_set:{slot_id}:max_trades:50"),
+                InlineKeyboardButton("100 trades", callback_data=f"cfg_set:{slot_id}:max_trades:100"),
+            ],
+            [
+                InlineKeyboardButton("✏️ Valeur personnalisée", callback_data=f"cfg_prompt:{slot_id}:max_trades"),
+            ],
+            [
+                InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}"),
+            ],
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def prompt_cancel_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Menu de retour lors d'une saisie texte personnalisée."""
+        buttons = [
+            [
+                InlineKeyboardButton("🔙 Annuler la saisie / Retour Slot", callback_data=f"cfg_slot:{slot_id}"),
+            ],
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def confirmation_menu(slot_id: str, is_live: bool = False) -> InlineKeyboardMarkup:
+        """Menu de confirmation de sauvegarde des modifications."""
+        buttons = [
+            [
+                InlineKeyboardButton("✅ Confirmer la sauvegarde", callback_data=f"cfg_save:{slot_id}"),
+                InlineKeyboardButton("❌ Annuler", callback_data=f"cfg_cancel:{slot_id}"),
+            ],
+            [
+                InlineKeyboardButton("✏️ Modifier un autre paramètre", callback_data=f"cfg_slot:{slot_id}"),
+            ],
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def capital_menu(view_mode: str | bool = "all") -> InlineKeyboardMarkup:
+        """
+        Menu d'actions pour le rapport de capital.
+        Supporte :
+        - view_mode = "all" (vue unifiée PAPER + DEMO + LIVE complètement séparés)
+        - view_mode = "paper" (vue filtrée PAPER)
+        - view_mode = "demo" (vue filtrée DEMO)
+        - view_mode = "live" (vue filtrée LIVE)
+        """
+        if isinstance(view_mode, bool):
+            view_mode = "live" if view_mode else "demo"
+
+        buttons: list[list[InlineKeyboardButton]] = []
+        if view_mode == "all":
+            buttons.append([
+                InlineKeyboardButton("🔄 Actualiser", callback_data="capital_refresh:all"),
+            ])
+            buttons.append([
+                InlineKeyboardButton("📝 Mode PAPER", callback_data="capital_view:paper"),
+                InlineKeyboardButton("🧪 Mode DEMO", callback_data="capital_view:demo"),
+                InlineKeyboardButton("🟢 Mode LIVE", callback_data="capital_view:live"),
+            ])
+        elif view_mode == "paper":
+            buttons.append([
+                InlineKeyboardButton("🔄 Actualiser", callback_data="capital_refresh:paper"),
+                InlineKeyboardButton("📊 Vue Globale", callback_data="capital_view:all"),
+            ])
+            buttons.append([
+                InlineKeyboardButton("🧪 Mode DEMO", callback_data="capital_view:demo"),
+                InlineKeyboardButton("🟢 Mode LIVE", callback_data="capital_view:live"),
+            ])
+        elif view_mode == "demo":
+            buttons.append([
+                InlineKeyboardButton("🔄 Actualiser", callback_data="capital_refresh:demo"),
+                InlineKeyboardButton("📊 Vue Globale", callback_data="capital_view:all"),
+            ])
+            buttons.append([
+                InlineKeyboardButton("📝 Mode PAPER", callback_data="capital_view:paper"),
+                InlineKeyboardButton("🟢 Mode LIVE", callback_data="capital_view:live"),
+            ])
+        else:  # live
+            buttons.append([
+                InlineKeyboardButton("🔄 Actualiser", callback_data="capital_refresh:live"),
+                InlineKeyboardButton("📊 Vue Globale", callback_data="capital_view:all"),
+            ])
+            buttons.append([
+                InlineKeyboardButton("📝 Mode PAPER", callback_data="capital_view:paper"),
+                InlineKeyboardButton("🧪 Mode DEMO", callback_data="capital_view:demo"),
+            ])
+
+        buttons.append([
+            InlineKeyboardButton("⬅️ Retour Dashboard", callback_data="dash_home"),
+        ])
+        return InlineKeyboardMarkup(buttons)
+
+    # ==========================================================
+    # DASHBOARD & NAVIGATION PRINCIPALE
+    # ==========================================================
+
+    @staticmethod
+    def dashboard_menu() -> InlineKeyboardMarkup:
+        """
+        Menu principal interactif (Dashboard).
+        """
+        buttons = [
+            [
+                InlineKeyboardButton("📝 PAPER", callback_data="dash_env:paper"),
+                InlineKeyboardButton("🧪 DEMO", callback_data="dash_env:demo"),
+                InlineKeyboardButton("🔴 LIVE", callback_data="dash_env:live"),
+            ],
+            [
+                InlineKeyboardButton("📊 Dashboard", callback_data="dash_home"),
+                InlineKeyboardButton("🎯 Slots", callback_data="dash_slots"),
+            ],
+            [
+                InlineKeyboardButton("💰 Capital", callback_data="dash_capital"),
+                InlineKeyboardButton("⚠️ Risque", callback_data="dash_risk"),
+            ],
+            [
+                InlineKeyboardButton("📈 Positions", callback_data="dash_positions:all"),
+                InlineKeyboardButton("📡 Streams", callback_data="dash_streams"),
+            ],
+            [
+                InlineKeyboardButton("⚙️ Configuration", callback_data="cfg_list"),
+                InlineKeyboardButton("📜 Trades", callback_data="dash_trades:today"),
+            ],
+            [
+                InlineKeyboardButton("🧠 Signaux", callback_data="dash_signals"),
+                InlineKeyboardButton("🩺 Santé", callback_data="dash_health"),
+            ],
+            [
+                InlineKeyboardButton("🛑 Emergency Stop", callback_data="dash_emerg_prompt"),
+            ],
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def environment_dashboard_menu(env_code: str) -> InlineKeyboardMarkup:
+        """Navigation dédiée pour un dashboard d'environnement (paper, demo, live)."""
+        env_norm = env_code.lower()
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🎯 Slots", callback_data=f"dash_slots_env:{env_norm}"),
+                InlineKeyboardButton("📈 Positions", callback_data=f"dash_positions:{env_norm}"),
+            ],
+            [
+                InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_env:{env_norm}"),
+                InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+            ],
+        ])
+
+    @staticmethod
+    def slots_env_menu(demo_active: int = 0, live_active: int = 0, paper_active: int = 0) -> InlineKeyboardMarkup:
+        """
+        Sélection de l'environnement PAPER / DEMO / LIVE pour les slots.
+        """
+        buttons = [
+            [
+                InlineKeyboardButton(f"📝 PAPER ({paper_active}/10 actifs)", callback_data="dash_slots_env:paper"),
+            ],
+            [
+                InlineKeyboardButton(f"🧪 DEMO ({demo_active}/10 actifs)", callback_data="dash_slots_env:demo"),
+                InlineKeyboardButton(f"🔴 LIVE ({live_active}/5 actifs)", callback_data="dash_slots_env:live"),
+            ],
+            [
+                InlineKeyboardButton("📋 Tous les slots configurés", callback_data="cfg_configured_slots"),
+            ],
+            [
+                InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+            ],
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def slots_list_menu(slots: list[Any], states_dict: dict[str, Any], env_name: str) -> InlineKeyboardMarkup:
+        """
+        Grille de sélection des slots d'un environnement avec statut visuel.
+        """
+        buttons: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+
+        icon_map = {
+            "RUNNING": "🟢",
+            "WAITING_DATA": "🟡",
+            "PAUSED": "⏸️",
+            "STOPPED": "🔴",
+            "ERROR": "⚠️",
+            "UNCONFIGURED": "⚪",
+        }
+
+        for slot in slots:
+            st = states_dict.get(slot.slot_id, "UNCONFIGURED")
+            st_val = getattr(st, "value", str(st)).upper()
+            icon = icon_map.get(st_val, "⚪")
+            label = f"{icon} {slot.slot_id}"
+            row.append(InlineKeyboardButton(label, callback_data=f"dash_slot:{slot.slot_id}"))
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+
+        buttons.append([
+            InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_slots_env:{env_name}"),
+            InlineKeyboardButton("🔙 Environnements", callback_data="dash_slots"),
+        ])
+        buttons.append([
+            InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+        ])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def slot_detail_menu(slot_id: str, state: Any, is_live: bool = False) -> InlineKeyboardMarkup:
+        """
+        Fiche d'action d'un slot spécifique.
+        """
+        st_val = getattr(state, "value", str(state)).upper() if state is not None else "UNCONFIGURED"
+        buttons: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton("⚙️ Configurer", callback_data=f"cfg_slot:{slot_id}"),
+                InlineKeyboardButton("📊 Position", callback_data=f"dash_slot_pos:{slot_id}"),
+            ],
+            [
+                InlineKeyboardButton("🧠 Signaux", callback_data="dash_signals"),
+                InlineKeyboardButton("📡 Streams", callback_data="dash_streams"),
+            ],
+        ]
+
+        action_row: list[InlineKeyboardButton] = []
+        if st_val in ("RUNNING", "WAITING_DATA"):
+            action_row.append(InlineKeyboardButton("⏸️ Pause", callback_data=f"dash_slot_act:{slot_id}:pause"))
+            action_row.append(InlineKeyboardButton("⏹️ Stop", callback_data=f"dash_slot_act:{slot_id}:stop"))
+        elif st_val == "PAUSED":
+            action_row.append(InlineKeyboardButton("▶️ Reprendre", callback_data=f"dash_slot_act:{slot_id}:start"))
+            action_row.append(InlineKeyboardButton("⏹️ Stop", callback_data=f"dash_slot_act:{slot_id}:stop"))
+        elif st_val == "STOP_PENDING":
+            action_row.append(InlineKeyboardButton("⏳ Arrêt en cours (TP/SL)", callback_data=f"dash_slot:{slot_id}"))
+        else:
+            action_row.append(InlineKeyboardButton("▶️ Démarrer", callback_data=f"dash_slot_act:{slot_id}:start"))
+        buttons.append(action_row)
+
+        env_code = "paper" if slot_id.startswith("paper-") else ("live" if is_live else "demo")
+        buttons.append([
+            InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_slot:{slot_id}"),
+            InlineKeyboardButton("🔙 Liste Slots", callback_data=f"dash_slots_env:{env_code}"),
+        ])
+        buttons.append([
+            InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+        ])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def slot_action_confirm_menu(slot_id: str, action: str, is_live: bool = False) -> InlineKeyboardMarkup:
+        """
+        Confirmation avant action d'état sur un slot (Start, Pause, Stop).
+        """
+        confirm_btn = (
+            InlineKeyboardButton(f"⚠️ CONFIRMER {action.upper()}", callback_data=f"dash_slot_confirm:{slot_id}:{action}")
+            if is_live
+            else InlineKeyboardButton(f"✅ Confirmer {action.upper()}", callback_data=f"dash_slot_confirm:{slot_id}:{action}")
+        )
+        buttons = [
+            [
+                confirm_btn,
+                InlineKeyboardButton("❌ Annuler", callback_data=f"dash_slot:{slot_id}"),
+            ]
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def positions_menu(positions: list[Any], filter_env: str = "all") -> InlineKeyboardMarkup:
+        """
+        Menu des positions ouvertes avec filtres et actions de clôture.
+        """
+        buttons: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton("📝 PAPER", callback_data="dash_positions:paper"),
+                InlineKeyboardButton("🧪 DEMO", callback_data="dash_positions:demo"),
+                InlineKeyboardButton("🔴 LIVE", callback_data="dash_positions:live"),
+                InlineKeyboardButton("🌐 TOUTES", callback_data="dash_positions:all"),
+            ]
+        ]
+
+        for p in positions:
+            slot_obj = getattr(p, "slot", None)
+            slot_id = getattr(slot_obj, "slot_id", None) or getattr(p, "slot_id", "N/A")
+            symbol = getattr(p, "symbol", "N/A")
+            env_val = getattr(p, "environment", None) or getattr(slot_obj, "trading_mode", None)
+            if env_val != TradingEnvironment.PAPER:
+                buttons.append([
+                    InlineKeyboardButton(f"❌ Fermer {symbol} ({slot_id})", callback_data=f"dash_pos_close_prompt:{slot_id}:{symbol}")
+                ])
+
+        buttons.append([
+            InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_positions:{filter_env}"),
+            InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+        ])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def position_close_confirm_menu(slot_id: str, symbol: str, is_live: bool = False) -> InlineKeyboardMarkup:
+        """
+        Confirmation de fermeture manuelle de position.
+        """
+        confirm_btn = (
+            InlineKeyboardButton("🔴 CONFIRMER FERMETURE LIVE", callback_data=f"dash_pos_close_confirm:{slot_id}:{symbol}")
+            if is_live
+            else InlineKeyboardButton("✅ Confirmer la fermeture", callback_data=f"dash_pos_close_confirm:{slot_id}:{symbol}")
+        )
+        buttons = [
+            [
+                confirm_btn,
+                InlineKeyboardButton("❌ Annuler", callback_data="dash_positions:all"),
+            ]
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def emergency_stop_confirm_menu() -> InlineKeyboardMarkup:
+        """
+        Confirmation de l'Emergency Stop.
+        """
+        buttons = [
+            [
+                InlineKeyboardButton("🛑 OUI, ARRÊTER TOUS LES SLOTS", callback_data="dash_emerg_confirm"),
+            ],
+            [
+                InlineKeyboardButton("❌ Annuler / Retour", callback_data="dash_home"),
+            ]
+        ]
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def signals_menu() -> InlineKeyboardMarkup:
+        """
+        Clavier pour la vue des signaux récents.
+        """
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🔄 Actualiser", callback_data="dash_signals"),
+                InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+            ]
+        ])
+
+    @staticmethod
+    def trades_menu(period: str = "today") -> InlineKeyboardMarkup:
+        """
+        Clavier pour l'historique des trades.
+        """
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("📅 Aujourd'hui", callback_data="dash_trades:today"),
+                InlineKeyboardButton("📆 7 Jours", callback_data="dash_trades:week"),
+                InlineKeyboardButton("📊 30 Jours", callback_data="dash_trades:month"),
+            ],
+            [
+                InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_trades:{period}"),
+                InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+            ]
+        ])
+
+    @staticmethod
+    def health_menu() -> InlineKeyboardMarkup:
+        """
+        Clavier pour le diagnostic de santé.
+        """
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🔄 Actualiser", callback_data="dash_health"),
+                InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+            ]
+        ])
+
+    @staticmethod
+    def back_to_dashboard_menu() -> InlineKeyboardMarkup:
+        """
+        Clavier simple de retour au dashboard.
+        """
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+            ]
+        ])

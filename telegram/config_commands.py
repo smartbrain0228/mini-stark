@@ -1,0 +1,1181 @@
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from telegram import Update
+from telegram.error import (
+    BadRequest,
+    NetworkError,
+    TimedOut,
+)
+from telegram.ext import ContextTypes
+
+from config.assets import get_asset
+from config.mode import TradingMode
+from config.risk_profiles import RiskType
+from config.strategies import get_strategy
+from config.timeframe_profiles import get_profile
+from config.trading_mode import TradingEnvironment
+from core.models.slot import Slot
+from core.models.slot_config import SlotConfig
+from core.slot_registry import ALL_SLOTS, get_slot
+from storage.slot_configs import SlotConfigRepository
+from telegram.auth import is_authorized
+from telegram.menus import TelegramMenus
+
+import logging
+logger = logging.getLogger(__name__)
+
+
+class ConfigCommands:
+    """
+    Gestionnaire interactif de la configuration des slots via Telegram.
+    """
+
+    def __init__(
+        self,
+        *,
+        orchestrator: Any | None = None,
+        spot_ws: Any | None = None,
+        futures_ws: Any | None = None,
+        repository: Any | None = None,
+    ) -> None:
+        self._repository = repository if repository is not None else SlotConfigRepository()
+        try:
+            from storage.trades import TradeRepository
+            self._trade_repository = TradeRepository()
+        except Exception:
+            self._trade_repository = None
+        self._orchestrator = orchestrator
+        self._spot_ws = spot_ws
+        self._futures_ws = futures_ws
+        self._registry = None
+        self._worker = None
+        # Stockage temporaire des brouillons en mémoire : key = f"{user_id}:{slot_id}"
+        self._drafts: dict[str, SlotConfig] = {}
+        # Suivi des saisies texte personnalisées en attente : key = str(user_id) -> {"slot_id": slot_id, "field": field}
+        self._pending_input: dict[str, dict[str, str]] = {}
+
+    def set_repository(self, repository: Any) -> None:
+        """Associe le repository de configuration des slots (Supabase ou SQLite local)."""
+        if repository is not None:
+            self._repository = repository
+
+    def set_orchestrator(self, orchestrator: Any) -> None:
+        """Associe le SlotOrchestrator pour recharger les configurations à chaud."""
+        self._orchestrator = orchestrator
+        repo = getattr(orchestrator, "_slot_config_repo", None) if orchestrator is not None else None
+        if repo is not None:
+            self._repository = repo
+
+    async def _count_executed_trades_for_slot(self, slot: Slot) -> int:
+        if slot.trading_mode == TradingEnvironment.PAPER:
+            paper_engine = getattr(self._orchestrator, "_paper_engine", None) if self._orchestrator is not None else None
+            if paper_engine is not None:
+                return int(paper_engine.count_executed_trades_for_slot(slot.slot_id))
+            return 0
+        if self._trade_repository is not None:
+            try:
+                return int(await self._trade_repository.count_executed_trades_for_slot(slot=slot))
+            except Exception:
+                return 0
+        return 0
+
+    def set_worker(self, worker: Any) -> None:
+        """Associe le MarketStrategyWorker pour reconfigurer les slots à chaud."""
+        self._worker = worker
+
+    def set_websockets(
+        self,
+        *,
+        spot_ws: Any | None = None,
+        futures_ws: Any | None = None,
+        registry: Any | None = None,
+    ) -> None:
+        """Associe les clients WebSocket Spot et Futures ainsi que le registre pour l'observabilité."""
+        if spot_ws is not None:
+            self._spot_ws = spot_ws
+        if futures_ws is not None:
+            self._futures_ws = futures_ws
+        if registry is not None:
+            self._registry = registry
+
+    def _get_draft_key(self, user_id: int | str, slot_id: str) -> str:
+        return f"{user_id}:{slot_id}"
+
+    def is_waiting_input(self, user_id: int | str) -> bool:
+        """Vérifie si une saisie texte personnalisée est en attente pour cet utilisateur."""
+        return str(user_id) in self._pending_input
+
+    def cancel_waiting_input(self, user_id: int | str) -> None:
+        """Annule toute attente de saisie texte personnalisée pour cet utilisateur."""
+        self._pending_input.pop(str(user_id), None)
+
+    async def _safe_edit_message(
+        self,
+        query: Any,
+        *,
+        text: str,
+        parse_mode: str = "HTML",
+        reply_markup: Any = None,
+    ) -> None:
+        """Modifie le message Telegram avec gestion robuste des timeouts et de 'Message is not modified'."""
+        for attempt in range(2):
+            try:
+                await query.edit_message_text(
+                    text=text,
+                    parse_mode=parse_mode,
+                    reply_markup=reply_markup,
+                )
+                return
+            except BadRequest as e:
+                if "Message is not modified" in str(e):
+                    return
+                raise
+            except (TimedOut, NetworkError) as e:
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                logger.warning(
+                    f"Telegram _safe_edit_message : échec après timeout transitoire ({e})"
+                )
+
+    async def _get_or_init_slot_config(self, slot: Slot) -> SlotConfig:
+        """Récupère la configuration existante ou la provisionne avec les valeurs initiales."""
+        config = await self._repository.get(slot=slot)
+        if config is None:
+            config = await self._repository.get_or_create_default(
+                slot=slot,
+                asset_symbol="BTCUSDT",
+                strategy=get_strategy("strategy_1"),
+                strategy_timeframe_profile=get_profile(1),
+                execution_mode=TradingMode.AUTO,
+                capital_max=100.0,
+                risk_type=RiskType.FIXED,
+                risk_max=10.0,
+                leverage_max=5,
+            )
+        return config
+
+    @staticmethod
+    def _get_state_icon(state: Any) -> str:
+        """Retourne l'émoticône correspondant à l'état runtime du slot."""
+        st_val = getattr(state, "value", str(state)).upper() if state is not None else ""
+        if st_val == "WAITING_DATA":
+            return "🟡"
+        elif st_val == "RUNNING":
+            return "🟢"
+        elif st_val == "STOPPED":
+            return "🔴"
+        elif st_val == "PAUSED":
+            return "⏸️"
+        elif st_val == "ERROR":
+            return "❌"
+        elif st_val == "QUOTA_REACHED":
+            return "⛔"
+        elif st_val == "LOADING":
+            return "🔄"
+        elif st_val == "CONFIGURED":
+            return "⚪"
+        else:
+            return "⚪"
+
+    def _format_stream_status_label(
+        self,
+        ws: Any | None,
+        stream_name: str,
+        enabled: bool = True,
+    ) -> str:
+        """
+        Formate l'état opérationnel d'un flux marché selon les 4 états explicites :
+        - 🟢 Actif — dernière clôture reçue : HH:MM
+        - 🟡 Connecté — attente prochaine clôture
+        - 🔴 Déconnecté / erreur
+        - ⚪ Désactivé
+        """
+        if not enabled:
+            return "⚪ Désactivé"
+
+        if ws is None:
+            return "🔴 Déconnecté / erreur"
+
+        try:
+            if not getattr(ws, "is_connected", False):
+                return "🔴 Déconnecté / erreur"
+
+            st, last_at = ws.get_stream_status(stream_name)
+            if st == "OK" and last_at:
+                return f"🟢 Actif — dernière clôture reçue : {last_at}"
+            elif st == "PENDING" or getattr(ws, "is_connected", False):
+                return "🟡 Connecté — attente prochaine clôture"
+            else:
+                return "🔴 Déconnecté / erreur"
+        except Exception:
+            return "🔴 Déconnecté / erreur"
+
+    def _format_slot_streams_block(self, config: SlotConfig) -> str:
+        """
+        Formate la section textuelle '📡 FLUX MARCHÉ' pour un slot donné
+        en résolvant à la demande l'état réel des flux nécessaires sur les WebSockets.
+        """
+        symbol = config.asset_symbol.upper()
+        htf_str = config.strategy_timeframe_profile.htf.upper()
+        ltf_str = config.strategy_timeframe_profile.ltf.upper()
+
+        spot_htf_stream = f"{symbol.lower()}@kline_{config.strategy_timeframe_profile.htf.lower()}"
+        futures_htf_stream = f"{symbol.lower()}@kline_{config.strategy_timeframe_profile.htf.lower()}"
+        futures_ltf_stream = f"{symbol.lower()}@kline_{config.strategy_timeframe_profile.ltf.lower()}"
+
+        # 1. Spot HTF
+        spot_htf_status = self._format_stream_status_label(self._spot_ws, spot_htf_stream)
+        spot_htf_line = f"• <b>Spot HTF ({htf_str}) :</b> {spot_htf_status}"
+
+        # 2. Futures HTF
+        futures_htf_status = self._format_stream_status_label(self._futures_ws, futures_htf_stream)
+        futures_htf_line = f"• <b>Futures HTF ({htf_str}) :</b> {futures_htf_status}"
+
+        # 3. Futures LTF
+        futures_ltf_status = self._format_stream_status_label(self._futures_ws, futures_ltf_stream)
+        futures_ltf_line = f"• <b>Futures LTF ({ltf_str}) :</b> {futures_ltf_status}"
+
+        # 4. SL Monitor (Futures)
+        if not config.dynamic_stop_loss_enabled or not config.stop_loss_monitor_timeframe:
+            sl_mon_line = f"• <b>SL Monitor (—) :</b> {self._format_stream_status_label(None, '', enabled=False)}"
+        else:
+            sl_tf_str = config.stop_loss_monitor_timeframe.upper()
+            sl_stream = f"{symbol.lower()}@kline_{config.stop_loss_monitor_timeframe.lower()}"
+            sl_status = self._format_stream_status_label(self._futures_ws, sl_stream)
+            sl_mon_line = f"• <b>SL Monitor ({sl_tf_str}) :</b> {sl_status}"
+
+        # 5. TP Monitor (Futures)
+        if not config.dynamic_take_profit_enabled or not config.take_profit_monitor_timeframe:
+            tp_mon_line = f"• <b>TP Monitor (—) :</b> {self._format_stream_status_label(None, '', enabled=False)}"
+        else:
+            tp_tf_str = config.take_profit_monitor_timeframe.upper()
+            tp_stream = f"{symbol.lower()}@kline_{config.take_profit_monitor_timeframe.lower()}"
+            tp_status = self._format_stream_status_label(self._futures_ws, tp_stream)
+            tp_mon_line = f"• <b>TP Monitor ({tp_tf_str}) :</b> {tp_status}"
+
+        return (
+            "📡 <b>FLUX MARCHÉ</b>\n"
+            f"{spot_htf_line}\n"
+            f"{futures_htf_line}\n"
+            f"{futures_ltf_line}\n"
+            f"{sl_mon_line}\n"
+            f"{tp_mon_line}\n\n"
+        )
+
+    def _format_slot_display(
+        self,
+        *,
+        slot: Slot,
+        config: SlotConfig,
+        is_draft: bool = False,
+        error_msg: str | None = None,
+        executed_count: int = 0,
+    ) -> str:
+        """Formate la présentation textuelle complète d'un slot."""
+        is_live = slot.trading_mode == TradingEnvironment.LIVE
+        env_label = "🔴 LIVE" if is_live else "🧪 DEMO"
+        status_header = "📝 <b>MODIFICATION EN COURS (Brouillon non sauvegardé)</b>\n" if is_draft else ""
+        live_warning = "\n⚠️ <b>ENVIRONNEMENT LIVE — ARGENT RÉEL</b>\n" if is_live else ""
+
+        runtime_badge = ""
+        if self._orchestrator is not None:
+            try:
+                st = self._orchestrator.get_slot_runtime_state(slot.slot_id)
+                icon = self._get_state_icon(st)
+                st_name = getattr(st, "value", str(st))
+                runtime_badge = f"\n⚡ <b>État Runtime :</b> {icon} <b>{st_name}</b>\n"
+            except Exception:
+                pass
+
+        streams_block = self._format_slot_streams_block(config)
+
+        sl_mon = config.stop_loss_monitor_timeframe.upper() if config.stop_loss_monitor_timeframe else "—"
+        tp_mon = config.take_profit_monitor_timeframe.upper() if config.take_profit_monitor_timeframe else "—"
+        risk_unit = "USDT" if config.risk_type == RiskType.FIXED else "%"
+
+        if config.max_trades is not None:
+            trades_rem = max(0, config.max_trades - executed_count)
+            trades_status_lines = (
+                f"• <b>Trades max :</b> <code>{config.max_trades}</code>\n"
+                f"• <b>Trades exécutés :</b> <code>{executed_count} / {config.max_trades}</code>\n"
+                f"• <b>Trades restants :</b> <code>{trades_rem}</code>\n"
+            )
+        else:
+            trades_status_lines = (
+                f"• <b>Trades max :</b> <code>∞ Illimité</code>\n"
+                f"• <b>Trades exécutés :</b> <code>{executed_count}</code>\n"
+            )
+
+        err_block = f"\n❌ <b>Erreur de validation :</b> {error_msg}\n" if error_msg else ""
+
+        return (
+            f"{status_header}"
+            f"🎰 <b>SLOT {slot.slot_id}</b>\n\n"
+            f"🌐 <b>Environnement :</b> {env_label}"
+            f"{live_warning}"
+            f"{runtime_badge}\n"
+            f"📊 <b>STRATÉGIE</b>\n"
+            f"• <b>Actif :</b> <code>{config.asset_symbol}</code>\n"
+            f"• <b>Stratégie :</b> {config.strategy.name} (<code>{config.strategy.code}</code>)\n"
+            f"• <b>HTF :</b> <code>{config.strategy_timeframe_profile.htf.upper()}</code>\n"
+            f"• <b>LTF :</b> <code>{config.strategy_timeframe_profile.ltf.upper()}</code> "
+            f"(<i>{config.strategy_timeframe_profile.name}</i>)\n\n"
+            f"{streams_block}"
+            f"⚙️ <b>EXÉCUTION</b>\n"
+            f"• <b>Mode :</b> <b>{config.execution_mode.value.upper()}</b>\n"
+            f"• <b>Capital max :</b> <code>{config.capital_max:g} USDT</code>\n"
+            f"• <b>Positions max :</b> <code>{config.max_positions}</code>\n"
+            f"{trades_status_lines}\n"
+            f"⚠️ <b>RISQUE</b>\n"
+            f"• <b>Type :</b> <code>{config.risk_type.value.upper()}</code>\n"
+            f"• <b>Risque max :</b> <code>{config.risk_max:g} {risk_unit}</code>\n"
+            f"• <b>Levier max :</b> <code>{config.leverage_max}x</code>\n\n"
+            f"🛡️ <b>GESTION DYNAMIQUE</b>\n"
+            f"• <b>Dynamic SL :</b> {'✅ Activé' if config.dynamic_stop_loss_enabled else '❌ Désactivé'}\n"
+            f"• <b>SL Monitor :</b> <code>{sl_mon}</code>\n"
+            f"• <b>Dynamic TP :</b> {'✅ Activé' if config.dynamic_take_profit_enabled else '❌ Désactivé'}\n"
+            f"• <b>TP Monitor :</b> <code>{tp_mon}</code>\n"
+            f"{err_block}"
+        )
+
+    async def show_configured_slots(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """
+        Affiche la liste récapitulative des slots actuellement configurés et leur état runtime.
+        Opération purement informative (read-only, aucune écriture Supabase).
+        """
+        user_id = update.effective_user.id if update.effective_user else "default"
+        self.cancel_waiting_input(user_id)
+
+        # 1. Parcourir les 15 slots et vérifier s'ils ont une configuration persistée
+        configured_demo: list[tuple[Slot, SlotConfig, Any]] = []
+        configured_live: list[tuple[Slot, SlotConfig, Any]] = []
+        all_configured_slots: list[Slot] = []
+
+        for slot in ALL_SLOTS:
+            config = await self._repository.get(slot=slot)
+            if config is not None:
+                all_configured_slots.append(slot)
+                st = None
+                if self._orchestrator is not None:
+                    try:
+                        st = self._orchestrator.get_slot_runtime_state(slot.slot_id)
+                    except Exception:
+                        st = None
+                if slot.trading_mode == TradingEnvironment.LIVE:
+                    configured_live.append((slot, config, st))
+                else:
+                    configured_demo.append((slot, config, st))
+
+        total_configured = len(all_configured_slots)
+        total_unconfigured = len(ALL_SLOTS) - total_configured
+
+        lines = ["📋 <b>SLOTS CONFIGURÉS</b>\n"]
+
+        if total_configured == 0:
+            lines.append("<i>Aucun slot n'est actuellement configuré dans Supabase.</i>\n")
+        else:
+            if configured_demo:
+                lines.append("🧪 <b>DEMO</b>\n")
+                for slot, config, st in configured_demo:
+                    num = slot.slot_id.split("-")[-1]
+                    icon = self._get_state_icon(st) if st else "⚪"
+                    st_label = getattr(st, "value", str(st)) if st else "CONFIGURED"
+                    lines.append(
+                        f"<b>[{num} • {slot.slot_id}]</b>\n"
+                        f"• Actif : <code>{config.asset_symbol}</code>\n"
+                        f"• État : {icon} <b>{st_label}</b>\n"
+                    )
+
+            if configured_live:
+                lines.append("🔴 <b>LIVE</b>\n")
+                for slot, config, st in configured_live:
+                    num = slot.slot_id.split("-")[-1]
+                    icon = self._get_state_icon(st) if st else "⚪"
+                    st_label = getattr(st, "value", str(st)) if st else "CONFIGURED"
+                    lines.append(
+                        f"<b>[{num} • {slot.slot_id}]</b>\n"
+                        f"• Actif : <code>{config.asset_symbol}</code>\n"
+                        f"• État : {icon} <b>{st_label}</b>\n"
+                    )
+
+        lines.append("📊 <b>RÉSUMÉ</b>\n")
+        lines.append(f"• <b>Configurés :</b> {total_configured} / {len(ALL_SLOTS)}")
+        lines.append(f"• <b>DEMO :</b> {len(configured_demo)}")
+        lines.append(f"• <b>LIVE :</b> {len(configured_live)}")
+        lines.append(f"• <b>Non configurés :</b> {total_unconfigured}")
+
+        text = "\n".join(lines)
+        keyboard = TelegramMenus.configured_slots_menu(all_configured_slots)
+
+        if update.callback_query:
+            await self._safe_edit_message(
+                update.callback_query,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        elif update.message:
+            await update.message.reply_text(
+                text=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+
+    async def show_streams_status(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """
+        Affiche l'état réel des flux WebSocket Spot (et Futures).
+        Opération purement informative (read-only, aucune écriture Supabase ni ordre Binance).
+        """
+        user_id = update.effective_user.id if update.effective_user else "default"
+        self.cancel_waiting_input(user_id)
+
+        lines = ["📡 <b>ÉTAT DES FLUX MARCHÉ</b>\n"]
+
+        # SPOT WEBSOCKET
+        spot_ws = self._spot_ws
+        if spot_ws is not None and spot_ws.is_connected:
+            metrics = spot_ws.get_metrics()
+            stream_list = spot_ws.subscribed_streams()
+            lines.append("🟢 <b>SPOT WEBSOCKET</b>")
+            lines.append("• <b>Connexion :</b> CONNECTÉE")
+            lines.append(f"• <b>Streams :</b> {len(stream_list)}\n")
+
+            if stream_list:
+                for stream in stream_list:
+                    parts = stream.split("@kline_")
+                    sym = parts[0].upper()
+                    tf = parts[1].upper() if len(parts) > 1 else ""
+                    last_at = spot_ws.last_candle_received_at.get(stream, "Aucune")
+                    status_reception = "OK" if last_at != "Aucune" else "En attente"
+                    lines.append(f"<b>{sym} • {tf}</b>")
+                    lines.append(f"• Dernière bougie : {last_at}")
+                    lines.append(f"• Réception : {status_reception}\n")
+            else:
+                lines.append("<i>Aucun stream Spot souscrit actuellement.</i>\n")
+
+            lines.append("📊 <b>RÉCEPTION SPOT</b>")
+            lines.append(f"• Bougies reçues : {metrics['candles_received_count']}")
+            lines.append(f"• Reconnexions : {metrics['reconnect_count']}")
+            lines.append(f"• Erreurs : {metrics.get('last_error') or 0}\n")
+        elif spot_ws is not None and spot_ws.is_running:
+            lines.append("🟡 <b>SPOT WEBSOCKET</b>")
+            lines.append("• <b>Connexion :</b> EN COURS DE CONNEXION")
+            lines.append(f"• <b>Streams :</b> {len(spot_ws.streams())}\n")
+            lines.append("📊 <b>RÉCEPTION SPOT</b>")
+            lines.append(f"• Bougies reçues : {spot_ws.candles_received_count}")
+            lines.append(f"• Reconnexions : {spot_ws.reconnect_count}")
+            lines.append(f"• Erreurs : {spot_ws.last_error or 0}\n")
+        else:
+            lines.append("🔴 <b>SPOT WEBSOCKET</b>")
+            lines.append("• <b>Connexion :</b> DÉCONNECTÉE")
+            lines.append("• <b>Streams :</b> 0\n")
+            lines.append("📊 <b>RÉCEPTION SPOT</b>")
+            lines.append("• Bougies reçues : 0")
+            lines.append("• Reconnexions : 0")
+            lines.append("• Erreurs : 0\n")
+
+        text = "\n".join(lines)
+        keyboard = TelegramMenus.market_streams_menu()
+
+        if update.callback_query:
+            await self._safe_edit_message(
+                update.callback_query,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        elif update.message:
+            await update.message.reply_text(
+                text=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+
+
+    async def config_menu_entry(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Point d'entrée de la gestion des slots."""
+        user_id = update.effective_user.id if update.effective_user else "default"
+        self.cancel_waiting_input(user_id)
+
+        text = (
+            "⚙️ <b>GESTION ET CONFIGURATION DES SLOTS</b>\n\n"
+            "Sélectionnez un slot pour afficher ou modifier ses paramètres de trading :"
+        )
+        keyboard = TelegramMenus.slots_menu()
+        if update.callback_query:
+            await self._safe_edit_message(
+                update.callback_query,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        elif update.message:
+            await update.message.reply_text(
+                text=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+
+    async def handle_text_input(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> bool:
+        """
+        Traite une saisie texte personnalisée (Capital, Risque, Trades Max).
+        """
+        if not update.message or not update.message.text:
+            return False
+
+        if not is_authorized(update):
+            return False
+
+        user_id = update.effective_user.id if update.effective_user else "default"
+        pending = self._pending_input.get(str(user_id))
+        if not pending:
+            return False
+
+        slot_id = pending["slot_id"]
+        field = pending["field"]
+        raw_text = update.message.text.strip().replace(",", ".")
+        slot = get_slot(slot_id)
+        draft_key = self._get_draft_key(user_id, slot_id)
+        current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
+
+        try:
+            if field == "capital":
+                val = float(raw_text)
+                draft_config = SlotConfig(
+                    asset_symbol=current_config.asset_symbol,
+                    strategy=current_config.strategy,
+                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
+                    execution_mode=current_config.execution_mode,
+                    capital_max=val,
+                    risk_type=current_config.risk_type,
+                    risk_max=current_config.risk_max,
+                    leverage_max=current_config.leverage_max,
+                    max_positions=current_config.max_positions,
+                    max_trades=current_config.max_trades,
+                    dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
+                    dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
+                    stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
+                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
+                )
+            elif field == "risk_val":
+                val = float(raw_text)
+                draft_config = SlotConfig(
+                    asset_symbol=current_config.asset_symbol,
+                    strategy=current_config.strategy,
+                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
+                    execution_mode=current_config.execution_mode,
+                    capital_max=current_config.capital_max,
+                    risk_type=current_config.risk_type,
+                    risk_max=val,
+                    leverage_max=current_config.leverage_max,
+                    max_positions=current_config.max_positions,
+                    max_trades=current_config.max_trades,
+                    dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
+                    dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
+                    stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
+                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
+                )
+            elif field == "max_trades":
+                if "." in raw_text:
+                    raise TypeError("max_trades doit être un entier (int) ou None")
+                val = int(raw_text)
+                draft_config = SlotConfig(
+                    asset_symbol=current_config.asset_symbol,
+                    strategy=current_config.strategy,
+                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
+                    execution_mode=current_config.execution_mode,
+                    capital_max=current_config.capital_max,
+                    risk_type=current_config.risk_type,
+                    risk_max=current_config.risk_max,
+                    leverage_max=current_config.leverage_max,
+                    max_positions=current_config.max_positions,
+                    max_trades=val,
+                    dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
+                    dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
+                    stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
+                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
+                )
+            elif field == "leverage":
+                if "." in raw_text:
+                    raise TypeError("leverage_max doit être un entier (int)")
+                val = int(raw_text)
+                draft_config = SlotConfig(
+                    asset_symbol=current_config.asset_symbol,
+                    strategy=current_config.strategy,
+                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
+                    execution_mode=current_config.execution_mode,
+                    capital_max=current_config.capital_max,
+                    risk_type=current_config.risk_type,
+                    risk_max=current_config.risk_max,
+                    leverage_max=val,
+                    max_positions=current_config.max_positions,
+                    max_trades=current_config.max_trades,
+                    dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
+                    dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
+                    stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
+                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
+                )
+            elif field == "sl_tf":
+                val = raw_text.lower()
+                draft_config = SlotConfig(
+                    asset_symbol=current_config.asset_symbol,
+                    strategy=current_config.strategy,
+                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
+                    execution_mode=current_config.execution_mode,
+                    capital_max=current_config.capital_max,
+                    risk_type=current_config.risk_type,
+                    risk_max=current_config.risk_max,
+                    leverage_max=current_config.leverage_max,
+                    max_positions=current_config.max_positions,
+                    max_trades=current_config.max_trades,
+                    dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
+                    dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
+                    stop_loss_monitor_timeframe=val,
+                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
+                )
+            else:
+                return False
+
+            self._drafts[draft_key] = draft_config
+            self._pending_input.pop(str(user_id), None)
+
+            executed_count = await self._count_executed_trades_for_slot(slot)
+            is_live = slot.trading_mode == TradingEnvironment.LIVE
+            summary_text = self._format_slot_display(
+                slot=slot,
+                config=draft_config,
+                is_draft=True,
+                executed_count=executed_count,
+            )
+            await update.message.reply_text(
+                text=summary_text + "\n❓ <b>Confirmer la sauvegarde ?</b>",
+                parse_mode="HTML",
+                reply_markup=TelegramMenus.confirmation_menu(slot_id, is_live=is_live),
+            )
+            return True
+
+        except Exception as exc:
+            err_text = (
+                f"❌ <b>Valeur invalide ({raw_text}) :</b> {exc}\n\n"
+                f"Veuillez saisir une valeur correcte (ou cliquez sur Annuler) :"
+            )
+            await update.message.reply_text(
+                text=err_text,
+                parse_mode="HTML",
+                reply_markup=TelegramMenus.prompt_cancel_menu(slot_id),
+            )
+            return True
+
+    async def handle_callback(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Routeur central des callbacks de configuration (pattern ^cfg_)."""
+        query = update.callback_query
+        if query is None or query.data is None:
+            return
+
+        if not is_authorized(update):
+            await query.answer("Accès non autorisé.", show_alert=True)
+            return
+
+        await query.answer()
+        data = query.data
+        user_id = update.effective_user.id if update.effective_user else "default"
+
+        # Toute action par bouton annule une saisie texte précédente en attente
+        if not data.startswith("cfg_prompt:"):
+            self.cancel_waiting_input(user_id)
+
+        # 1. Retour à la liste des slots
+        if data == "cfg_list":
+            await self.config_menu_entry(update, context)
+            return
+
+        # 1bis. Vue récapitulative des slots configurés et état runtime
+        if data == "cfg_configured_slots":
+            await self.show_configured_slots(update, context)
+            return
+
+        # 1ter. Vue d'état des flux marché (Spot / Futures)
+        if data in ("cfg_streams_status", "mkt_streams_status"):
+            await self.show_streams_status(update, context)
+            return
+
+        # 2. Affichage d'un slot spécifique : cfg_slot:<slot_id>
+        if data.startswith("cfg_slot:"):
+            slot_id = data.split(":", 1)[1]
+            slot = get_slot(slot_id)
+            draft_key = self._get_draft_key(user_id, slot_id)
+            config = self._drafts.get(draft_key)
+            is_draft = config is not None
+
+            if config is None:
+                config = await self._get_or_init_slot_config(slot)
+
+            executed_count = await self._count_executed_trades_for_slot(slot)
+            text = self._format_slot_display(slot=slot, config=config, is_draft=is_draft, executed_count=executed_count)
+            keyboard = TelegramMenus.slot_details_menu(slot_id)
+            await self._safe_edit_message(query, text=text, parse_mode="HTML", reply_markup=keyboard)
+            return
+
+        # 2bis. Demande de valeur personnalisée : cfg_prompt:<slot_id>:<field>
+        if data.startswith("cfg_prompt:"):
+            _, slot_id, field = data.split(":", 2)
+            slot = get_slot(slot_id)
+            draft_key = self._get_draft_key(user_id, slot_id)
+            current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
+
+            self._pending_input[str(user_id)] = {"slot_id": slot_id, "field": field}
+
+            if field == "capital":
+                prompt_text = (
+                    f"💰 <b>Valeur personnalisée — Capital Max pour {slot_id}</b>\n\n"
+                    f"Entrez le capital maximum en <b>USDT</b> (nombre strictement positif > 0, ex: <code>20</code>, <code>25</code>, <code>37.5</code>) :\n\n"
+                    f"<i>Envoyez simplement la valeur par message texte.</i>"
+                )
+            elif field == "risk_val":
+                unit = "USDT" if current_config.risk_type == RiskType.FIXED else "%"
+                prompt_text = (
+                    f"⚠️ <b>Valeur personnalisée — Risque Max ({current_config.risk_type.value}) pour {slot_id}</b>\n\n"
+                    f"Entrez la limite de risque max en <b>{unit}</b> (nombre strictement positif > 0, ex: <code>25</code>) :\n\n"
+                    f"<i>Envoyez simplement la valeur par message texte.</i>"
+                )
+            elif field == "max_trades":
+                prompt_text = (
+                    f"🎯 <b>Valeur personnalisée — Trades Max pour {slot_id}</b>\n\n"
+                    f"Entrez le nombre maximum de trades cumulés pour {slot_id} (entier ≥ 1, ex: <code>7</code>, <code>15</code>, <code>250</code>) :\n\n"
+                    f"<i>Envoyez simplement la valeur par message texte.</i>"
+                )
+            elif field == "leverage":
+                prompt_text = (
+                    f"⚡ <b>Valeur personnalisée — Levier Max pour {slot_id}</b>\n\n"
+                    f"Entrez le levier maximum en nombre entier strictement positif (ex: <code>7</code>, <code>10</code>, <code>15</code>, <code>20</code>) :\n\n"
+                    f"<i>Envoyez simplement la valeur par message texte.</i>"
+                )
+            elif field == "sl_tf":
+                prompt_text = (
+                    f"⏱️ <b>Valeur personnalisée — Timeframe SL Monitor pour {slot_id}</b>\n\n"
+                    f"Entrez un timeframe unitaire valide supporté par Binance (ex: <code>1m</code>, <code>3m</code>, <code>5m</code>, <code>15m</code>, <code>30m</code>, <code>1h</code>) :\n\n"
+                    f"<i>Envoyez simplement la valeur par message texte.</i>"
+                )
+            else:
+                return
+
+            await self._safe_edit_message(
+                query,
+                text=prompt_text,
+                parse_mode="HTML",
+                reply_markup=TelegramMenus.prompt_cancel_menu(slot_id),
+            )
+            return
+
+        # 3. Choix d'un paramètre à éditer : cfg_edit:<slot_id>:<field>
+        if data.startswith("cfg_edit:"):
+            _, slot_id, field = data.split(":", 2)
+            slot = get_slot(slot_id)
+
+            if field == "asset":
+                await self._safe_edit_message(
+                    query,
+                    text=f"🪙 <b>Choisir un actif pour le slot {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.assets_choices_menu(slot_id),
+                )
+            elif field == "strategy":
+                await self._safe_edit_message(
+                    query,
+                    text=f"🧠 <b>Choisir une stratégie pour le slot {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.strategies_choices_menu(slot_id),
+                )
+            elif field == "strat_tf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"⏱️ <b>Choisir le Timeframe Stratégie (Dual-Frame HTF/LTF) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.strategy_timeframes_choices_menu(slot_id),
+                )
+            elif field == "sl_tf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"⏱️ <b>Choisir le Timeframe de surveillance Dynamic SL pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.monitor_timeframes_choices_menu(slot_id, "sl_tf"),
+                )
+            elif field == "tp_tf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"⏱️ <b>Choisir le Timeframe de surveillance Dynamic TP pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.monitor_timeframes_choices_menu(slot_id, "tp_tf"),
+                )
+            elif field == "mode":
+                await self._safe_edit_message(
+                    query,
+                    text=f"⚙️ <b>Choisir le mode d'exécution pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.modes_choices_menu(slot_id),
+                )
+            elif field == "capital":
+                await self._safe_edit_message(
+                    query,
+                    text=f"💰 <b>Choisir le capital max (USDT) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.capital_choices_menu(slot_id),
+                )
+            elif field == "risk_type":
+                await self._safe_edit_message(
+                    query,
+                    text=f"🎯 <b>Choisir le type de risque pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.risk_type_choices_menu(slot_id),
+                )
+            elif field == "risk_val":
+                draft_key = self._get_draft_key(user_id, slot_id)
+                current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
+                await self._safe_edit_message(
+                    query,
+                    text=f"📊 <b>Choisir la limite de risque max ({current_config.risk_type.value}) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.risk_max_choices_menu(slot_id, current_config.risk_type),
+                )
+            elif field == "leverage":
+                await self._safe_edit_message(
+                    query,
+                    text=f"⚡ <b>Choisir le levier max pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.leverage_choices_menu(slot_id),
+                )
+            elif field == "max_pos":
+                await self._safe_edit_message(
+                    query,
+                    text=f"🔢 <b>Choisir le nombre max de positions pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.max_positions_choices_menu(slot_id),
+                )
+            elif field == "max_trades":
+                await self._safe_edit_message(
+                    query,
+                    text=f"🎯 <b>Choisir le quota max de trades pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.max_trades_choices_menu(slot_id),
+                )
+            return
+
+        # 4. Bascule de booléens (DSL / DTP) : cfg_toggle:<slot_id>:<field>
+        if data.startswith("cfg_toggle:"):
+            _, slot_id, toggle_field = data.split(":", 2)
+            slot = get_slot(slot_id)
+            draft_key = self._get_draft_key(user_id, slot_id)
+            current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
+
+            # Cloner pour modification dans le draft
+            dsl = current_config.dynamic_stop_loss_enabled
+            dtp = current_config.dynamic_take_profit_enabled
+
+            if toggle_field == "dsl":
+                dsl = not dsl
+            elif toggle_field == "dtp":
+                dtp = not dtp
+
+            executed_count = await self._count_executed_trades_for_slot(slot)
+
+            try:
+                draft_config = SlotConfig(
+                    asset_symbol=current_config.asset_symbol,
+                    strategy=current_config.strategy,
+                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
+                    execution_mode=current_config.execution_mode,
+                    capital_max=current_config.capital_max,
+                    risk_type=current_config.risk_type,
+                    risk_max=current_config.risk_max,
+                    leverage_max=current_config.leverage_max,
+                    max_positions=current_config.max_positions,
+                    max_trades=current_config.max_trades,
+                    dynamic_stop_loss_enabled=dsl,
+                    dynamic_take_profit_enabled=dtp,
+                    stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
+                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
+                )
+                self._drafts[draft_key] = draft_config
+                summary_text = self._format_slot_display(
+                    slot=slot,
+                    config=draft_config,
+                    is_draft=True,
+                    executed_count=executed_count,
+                )
+                is_live = slot.trading_mode == TradingEnvironment.LIVE
+                await self._safe_edit_message(
+                    query,
+                    text=summary_text + "\n❓ <b>Confirmer la sauvegarde ?</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.confirmation_menu(slot_id, is_live=is_live),
+                )
+            except Exception as e:
+                err_text = self._format_slot_display(
+                    slot=slot,
+                    config=current_config,
+                    error_msg=str(e),
+                    executed_count=executed_count,
+                )
+                await self._safe_edit_message(
+                    query,
+                    text=err_text,
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                )
+            return
+
+        # 5. Application d'une nouvelle valeur : cfg_set:<slot_id>:<field>:<val>
+        if data.startswith("cfg_set:"):
+            parts = data.split(":", 3)
+            slot_id = parts[1]
+            field = parts[2]
+            val = parts[3]
+            slot = get_slot(slot_id)
+            draft_key = self._get_draft_key(user_id, slot_id)
+            current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
+
+            asset_sym = current_config.asset_symbol
+            strat = current_config.strategy
+            strat_tf = current_config.strategy_timeframe_profile
+            mode = current_config.execution_mode
+            cap = current_config.capital_max
+            r_type = current_config.risk_type
+            r_val = current_config.risk_max
+            lev = current_config.leverage_max
+            max_pos = current_config.max_positions
+            max_tr = current_config.max_trades
+            dsl = current_config.dynamic_stop_loss_enabled
+            dtp = current_config.dynamic_take_profit_enabled
+            sl_tf = current_config.stop_loss_monitor_timeframe
+            tp_tf = current_config.take_profit_monitor_timeframe
+
+            if field == "asset":
+                asset_sym = get_asset(val).symbol
+            elif field == "strategy":
+                strat = get_strategy(val)
+            elif field == "strat_tf":
+                strat_tf = get_profile(int(val))
+            elif field == "mode":
+                mode = TradingMode(val)
+            elif field == "capital":
+                cap = float(val)
+            elif field == "risk_type":
+                r_type = RiskType(val)
+                # Réajuster par défaut à une valeur standard valide pour le type
+                r_val = 10.0 if r_type == RiskType.FIXED else 1.0
+            elif field == "risk_val":
+                r_val = float(val)
+            elif field == "leverage":
+                lev = int(val)
+            elif field == "max_pos":
+                max_pos = int(val)
+            elif field == "max_trades":
+                max_tr = None if val == "none" else int(val)
+            elif field == "sl_tf":
+                sl_tf = None if val == "none" else val.lower()
+            elif field == "tp_tf":
+                tp_tf = None if val == "none" else val.lower()
+
+            executed_count = await self._count_executed_trades_for_slot(slot)
+
+            try:
+                draft_config = SlotConfig(
+                    asset_symbol=asset_sym,
+                    strategy=strat,
+                    strategy_timeframe_profile=strat_tf,
+                    execution_mode=mode,
+                    capital_max=cap,
+                    risk_type=r_type,
+                    risk_max=r_val,
+                    leverage_max=lev,
+                    max_positions=max_pos,
+                    max_trades=max_tr,
+                    dynamic_stop_loss_enabled=dsl,
+                    dynamic_take_profit_enabled=dtp,
+                    stop_loss_monitor_timeframe=sl_tf,
+                    take_profit_monitor_timeframe=tp_tf,
+                )
+                self._drafts[draft_key] = draft_config
+                is_live = slot.trading_mode == TradingEnvironment.LIVE
+                summary_text = self._format_slot_display(
+                    slot=slot,
+                    config=draft_config,
+                    is_draft=True,
+                    executed_count=executed_count,
+                )
+                await self._safe_edit_message(
+                    query,
+                    text=summary_text + "\n❓ <b>Confirmer la sauvegarde ?</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.confirmation_menu(slot_id, is_live=is_live),
+                )
+            except Exception as e:
+                err_text = self._format_slot_display(
+                    slot=slot,
+                    config=current_config,
+                    error_msg=str(e),
+                    executed_count=executed_count,
+                )
+                await self._safe_edit_message(
+                    query,
+                    text=err_text,
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                )
+            return
+
+        # 6. Sauvegarde confirmée : cfg_save:<slot_id>
+        if data.startswith("cfg_save:"):
+            slot_id = data.split(":", 1)[1]
+            slot = get_slot(slot_id)
+            draft_key = self._get_draft_key(user_id, slot_id)
+            draft_config = self._drafts.get(draft_key)
+
+            if draft_config is None:
+                draft_config = await self._get_or_init_slot_config(slot)
+
+            try:
+                # 1. Écriture dans Supabase
+                await self._repository.update(slot=slot, config=draft_config)
+                # 2. Nettoyage du brouillon en mémoire
+                self._drafts.pop(draft_key, None)
+                # 3. Relecture réelle depuis Supabase
+                reloaded = await self._repository.get(slot=slot)
+                if reloaded is None:
+                    reloaded = draft_config
+
+                # 4. Actualisation à chaud du runtime SlotOrchestrator et des abonnements WebSocket
+                if self._orchestrator is not None:
+                    try:
+                        await self._orchestrator.reload_slot_config(slot_id, config=reloaded)
+                    except Exception as orch_err:
+                        logger.warning(
+                            f"Telegram cfg_save : impossible d'actualiser l'orchestrateur pour {slot_id} ({orch_err})"
+                        )
+
+                if self._registry is not None:
+                    try:
+                        self._registry.update_slot(slot, reloaded)
+                        if self._spot_ws is not None and self._spot_ws.is_connected:
+                            await self._spot_ws.sync_subscriptions()
+                        if self._futures_ws is not None and self._futures_ws.is_connected:
+                            await self._futures_ws.sync_subscriptions()
+                    except Exception as reg_err:
+                        logger.warning(
+                            f"Telegram cfg_save : impossible d'actualiser le registre de flux pour {slot_id} ({reg_err})"
+                        )
+
+                # 4bis. Reconfiguration à chaud du MarketStrategyWorker (reverse index, warm-up ciblé, readiness check)
+                if self._worker is not None:
+                    try:
+                        await self._worker.reconfigure_slot(slot, reloaded)
+                    except Exception as worker_err:
+                        logger.warning(
+                            f"Telegram cfg_save : impossible de reconfigurer le worker pour {slot_id} ({worker_err})"
+                        )
+
+                executed_count = await self._count_executed_trades_for_slot(slot)
+                saved_text = (
+                    "✅ <b>CONFIGURATION ENREGISTRÉE AVEC SUCCÈS DANS SUPABASE !</b>\n\n"
+                    + self._format_slot_display(
+                        slot=slot,
+                        config=reloaded,
+                        is_draft=False,
+                        executed_count=executed_count,
+                    )
+                )
+                await self._safe_edit_message(
+                    query,
+                    text=saved_text,
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                )
+            except Exception as exc:
+                executed_count = await self._count_executed_trades_for_slot(slot)
+                err_text = (
+                    f"❌ <b>Erreur lors de l'enregistrement dans Supabase :</b> {exc}\n\n"
+                    + self._format_slot_display(
+                        slot=slot,
+                        config=draft_config,
+                        is_draft=True,
+                        executed_count=executed_count,
+                    )
+                )
+                await self._safe_edit_message(
+                    query,
+                    text=err_text,
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.confirmation_menu(slot_id),
+                )
+            return
+
+        # 7. Annulation : cfg_cancel:<slot_id>
+        if data.startswith("cfg_cancel:"):
+            slot_id = data.split(":", 1)[1]
+            slot = get_slot(slot_id)
+            draft_key = self._get_draft_key(user_id, slot_id)
+            # Abandon des modifications temporaires
+            self._drafts.pop(draft_key, None)
+            # Relecture directe de la configuration existante dans Supabase
+            original_config = await self._get_or_init_slot_config(slot)
+
+            executed_count = await self._count_executed_trades_for_slot(slot)
+            cancel_text = (
+                "↩️ <b>Modifications annulées. Configuration originale conservée :</b>\n\n"
+                + self._format_slot_display(
+                    slot=slot,
+                    config=original_config,
+                    is_draft=False,
+                    executed_count=executed_count,
+                )
+            )
+            await self._safe_edit_message(
+                query,
+                text=cancel_text,
+                parse_mode="HTML",
+                reply_markup=TelegramMenus.slot_details_menu(slot_id),
+            )
+            return
+
+    # Méthodes de redirection pour commandes textuelles directes
+    async def risk(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self.config_menu_entry(update, context)
+
+    async def leverage(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self.config_menu_entry(update, context)
+
+    async def strategy(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self.config_menu_entry(update, context)
+
+    async def assets(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self.config_menu_entry(update, context)
+
+    async def mode(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self.config_menu_entry(update, context)
+
+    async def timeframe(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self.config_menu_entry(update, context)
