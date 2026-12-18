@@ -12,7 +12,6 @@ import logging
 from typing import Any
 
 from config.trading_mode import TradingEnvironment
-from core.bootstrap import Bootstrap
 from execution.exchange_interface import (
     ExchangeConditionalOrderSnapshot,
     ExchangeExecutionInterface,
@@ -281,39 +280,3 @@ async def resync_open_positions(
 
     return restored_count
 
-
-class Startup:
-    """
-    Démarrage du bot.
-    """
-
-    def __init__(self) -> None:
-        self.bootstrap = Bootstrap()
-
-    async def start(
-        self,
-        *,
-        trade_repository: TradeRepository | None = None,
-        position_manager: PositionManager | None = None,
-        exchange_adapter: ExchangeExecutionInterface | None = None,
-        orchestrator: Any | None = None,
-        demo_gateway: Any | None = None,
-        live_gateway: Any | None = None,
-    ) -> Bootstrap:
-        """
-        Initialise les composants et restaure les positions ouvertes.
-        """
-        if hasattr(self.bootstrap, "initialize"):
-            await self.bootstrap.initialize()
-
-        if trade_repository is not None and position_manager is not None:
-            await resync_open_positions(
-                trade_repository=trade_repository,
-                position_manager=position_manager,
-                exchange_adapter=exchange_adapter,
-                orchestrator=orchestrator,
-                demo_gateway=demo_gateway,
-                live_gateway=live_gateway,
-            )
-
-        return self.bootstrap
