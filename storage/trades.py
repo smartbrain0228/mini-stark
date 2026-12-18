@@ -1,20 +1,45 @@
+"""
+storage/trades.py
+
+Repository SQLite WAL transactionnel pour la persistance locale des trades DEMO
+dans `data/trading_state.db` (Étape 4 — Migration SQLite WAL).
+
+Garanties :
+1. Zéro dépendance à Supabase ou à l'ancienne Outbox distante.
+2. Mode WAL (`PRAGMA journal_mode=WAL`), `synchronous=NORMAL`, `busy_timeout=5000`,
+   et transactions atomiques explicites (`BEGIN IMMEDIATE ... COMMIT` / `ROLLBACK`).
+3. Tous les montants, prix, quantités, frais et PnL (`Decimal`) sont stockés en `TEXT`
+   exact sans jamais transiter par `float` en base.
+4. Isolation stricte vis-à-vis du Paper Trading interne (`data/paper_trading.db`) :
+   aucun trade `PAPER` n'est accepté (`_assert_not_paper` + contrainte SQL `CHECK`).
+5. Affectation de `trade.id` en mémoire uniquement après confirmation du `COMMIT` SQLite.
+"""
+
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from datetime import datetime, timedelta
-from decimal import Decimal
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from enum import Enum
+import json
 import logging
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+import sqlite3
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
+from uuid import uuid4
 
 from config.capital_profiles import CapitalProfile
 from config.leverage_profiles import LeverageProfile
 from config.risk_profiles import RiskProfile, RiskType
+from config.settings import (
+    TRADING_STATE_SQLITE_BUSY_TIMEOUT_MS,
+    TRADING_STATE_SQLITE_PATH,
+)
 from config.strategies import STRATEGIES, Strategy
 from config.timeframe_profiles import TIMEFRAME_PROFILES, TimeframeProfile
 from config.trading_mode import TradingEnvironment
-from storage.supabase import SUPABASE
 from strategy.models import (
     Trade,
     TradeSide,
@@ -24,40 +49,257 @@ from strategy.models import (
 if TYPE_CHECKING:
     from core.models.slot import Slot
 
+_T = TypeVar("_T")
+
 logger = logging.getLogger(__name__)
 
+TRADING_STATE_SCHEMA_VERSION = "1"
 
-_OPTIONAL_E5A_COLUMNS = (
+_DECIMAL_FIELDS: tuple[str, ...] = (
+    "entry_price",
+    "quantity",
+    "initial_stop_loss",
+    "stop_loss",
+    "take_profit",
+    "exit_price",
+    "pnl",
     "gross_pnl",
     "net_pnl",
+    "pnl_percent",
     "roe_percent",
+    "reward_risk_ratio",
     "entry_fee",
     "exit_fee",
-    "exit_reason",
-    "pnl_source",
-    "exchange_order_id",
-    "exchange_close_order_id",
-    "exchange_position_id",
-    "client_trade_uid",
+    "fees",
+    "slippage",
+    "last_swing_sl",
 )
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _normalize_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _dt_to_iso(dt: datetime | None) -> str | None:
+    norm = _normalize_utc(dt)
+    return norm.isoformat() if norm is not None else None
+
+
+def _iso_to_dt(raw: str | None) -> datetime | None:
+    if raw is None or not str(raw).strip():
+        return None
+    parsed = datetime.fromisoformat(str(raw).strip())
+    return _normalize_utc(parsed)
+
+
+def _dec_to_text(val: Decimal | int | str | float | None, *, field_name: str, required: bool = False) -> str | None:
+    if val is None:
+        if required:
+            raise ValueError(f"Le champ Decimal obligatoire '{field_name}' ne peut pas être None.")
+        return None
+    try:
+        dec = val if isinstance(val, Decimal) else Decimal(str(val))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError(f"Valeur Decimal invalide pour '{field_name}': {val!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"Valeur Decimal non finie interdite pour '{field_name}': {val!r}")
+    return str(dec)
+
+
+def _text_to_dec(raw: Any, *, default: Decimal | None = None) -> Decimal | None:
+    if raw is None or str(raw).strip() == "":
+        return default
+    if isinstance(raw, Decimal):
+        return raw
+    return Decimal(str(raw).strip())
+
+
+def validate_trading_state_db_path(sqlite_path: str) -> str:
+    clean = str(sqlite_path or "").strip()
+    if not clean:
+        raise ValueError("Chemin SQLite trading_state invalide (vide).")
+    if clean != ":memory:" and Path(clean).name.lower() == "paper_trading.db":
+        raise ValueError(
+            "VIOLATION ISOLATION : TradeRepository/SignalRepository ne doivent jamais pointer vers paper_trading.db."
+        )
+    return clean
+
+
+def ensure_trading_state_schema(conn: sqlite3.Connection) -> None:
+    """
+    Crée de façon idempotente, atomique et non destructive le schéma complet
+    (`trading_state_meta`, `trades`, `signals` et index) dans `data/trading_state.db`.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trading_state_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trades (
+                id TEXT PRIMARY KEY,
+                client_trade_uid TEXT NOT NULL,
+                slot_id TEXT NOT NULL,
+                trading_mode TEXT NOT NULL CHECK (trading_mode IN ('demo', 'live')),
+                symbol TEXT NOT NULL CHECK (length(trim(symbol)) > 0),
+                side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+                status TEXT NOT NULL CHECK (status IN ('PENDING', 'OPEN', 'CLOSED', 'CANCELED', 'CANCELLED')),
+                strategy_name TEXT NOT NULL,
+                strategy_json TEXT NOT NULL,
+                timeframe_profile_name TEXT NULL,
+                timeframe_profile_json TEXT NULL,
+                capital_profile_json TEXT NOT NULL,
+                risk_profile_json TEXT NOT NULL,
+                leverage_profile_json TEXT NOT NULL,
+                entry_price TEXT NOT NULL,
+                quantity TEXT NOT NULL,
+                initial_stop_loss TEXT NULL,
+                stop_loss TEXT NOT NULL,
+                take_profit TEXT NOT NULL,
+                exit_price TEXT NULL,
+                pnl TEXT NULL,
+                gross_pnl TEXT NULL,
+                net_pnl TEXT NULL,
+                pnl_percent TEXT NULL,
+                roe_percent TEXT NULL,
+                reward_risk_ratio TEXT NULL,
+                entry_fee TEXT NULL,
+                exit_fee TEXT NULL,
+                fees TEXT NULL,
+                slippage TEXT NULL,
+                is_be_reached INTEGER NOT NULL DEFAULT 0 CHECK (is_be_reached IN (0, 1)),
+                Trailing_activated INTEGER NOT NULL DEFAULT 0 CHECK (Trailing_activated IN (0, 1)),
+                last_swing_sl TEXT NULL,
+                exit_reason TEXT NULL,
+                pnl_source TEXT NULL,
+                exchange_order_id TEXT NULL,
+                exchange_close_order_id TEXT NULL,
+                exchange_position_id TEXT NULL,
+                analysis_time_sec REAL NULL,
+                execution_time_sec REAL NULL,
+                created_at TEXT NOT NULL,
+                closed_at TEXT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (trading_mode, client_trade_uid)
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_trades_slot_status
+                ON trades (slot_id, status);
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_trades_status
+                ON trades (status);
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_trades_mode_status_closed
+                ON trades (trading_mode, status, closed_at DESC, id DESC);
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS signals (
+                id TEXT PRIMARY KEY,
+                slot_id TEXT NULL,
+                symbol TEXT NULL,
+                strategy TEXT NOT NULL,
+                status TEXT NOT NULL,
+                spot_bias TEXT NOT NULL,
+                futures_bias TEXT NOT NULL,
+                premium_discount_json TEXT NULL,
+                sweep_json TEXT NULL,
+                mss_json TEXT NULL,
+                fvg_json TEXT NULL,
+                bos_json TEXT NULL,
+                trade_plan_json TEXT NULL,
+                reason TEXT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_signals_created_at
+                ON signals (created_at DESC, id DESC);
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_signals_status_created_at
+                ON signals (status, created_at DESC);
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO trading_state_meta (key, value, updated_at)
+            VALUES (?, ?, ?)
+            """,
+            ("schema_version", TRADING_STATE_SCHEMA_VERSION, _utc_now().isoformat()),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
 
 
 class TradeRepository:
     """
-    Responsable du stockage et de la persistance des trades dans Supabase.
-    Toutes les opérations d'E/S réseau Supabase sont exécutées de façon non-bloquante
-    via asyncio.to_thread afin de préserver l'intégrité de la boucle d'événements asyncio.
+    Responsable du stockage et de la persistance locale des trades DEMO dans SQLite WAL
+    (`data/trading_state.db`).
+    Toutes les opérations SQLite sont exécutées hors boucle d'événements asyncio sur un
+    worker dédié (`ThreadPoolExecutor(max_workers=1)`) avec transactions `BEGIN IMMEDIATE`.
     """
 
-    def __init__(self) -> None:
-        self._table = "trades"
-        self._journal_table = "trade_journal"
+    def __init__(
+        self,
+        *,
+        sqlite_path: str | None = None,
+        busy_timeout_ms: int | None = None,
+    ) -> None:
+        resolved_path = sqlite_path if sqlite_path is not None else TRADING_STATE_SQLITE_PATH
+        resolved_timeout = (
+            busy_timeout_ms if busy_timeout_ms is not None else TRADING_STATE_SQLITE_BUSY_TIMEOUT_MS
+        )
+        self._sqlite_path = validate_trading_state_db_path(resolved_path)
+        self._busy_timeout_ms = max(500, int(resolved_timeout))
+        self._conn: sqlite3.Connection | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._db_lock = asyncio.Lock()
         self._outbox: Any | None = None
-        self._outbox_initial_backoff_sec: float = 2.0
+
+    @property
+    def sqlite_path(self) -> str:
+        return self._sqlite_path
+
+    @property
+    def is_open(self) -> bool:
+        return self._conn is not None
 
     def set_outbox(self, outbox: Any | None) -> None:
-        """Attache une Outbox SQLite durable pour les opérations DEMO/LIVE."""
-        self._outbox = outbox
+        """Compatibilité d'interface : l'Outbox Supabase n'est plus utilisée en SQLite WAL direct."""
+        self._outbox = None
 
     @staticmethod
     def _assert_not_paper(trade: Trade) -> None:
@@ -66,200 +308,565 @@ class TradeRepository:
                 "VIOLATION ISOLATION : Un trade PAPER ne doit jamais être enregistré dans la table 'trades'."
             )
 
-    @staticmethod
-    def is_missing_column_error(exc: Exception) -> bool:
-        err_str = str(exc)
-        return "PGRST204" in err_str or "does not exist" in err_str or "Could not find" in err_str
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("TradeRepository SQLite n'est pas initialisé.")
+        return self._conn
 
-    @staticmethod
-    def strip_optional_e5a_columns(record: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in record.items() if k not in _OPTIONAL_E5A_COLUMNS}
+    async def _run_db(self, fn: Callable[..., _T], *args: Any) -> _T:
+        if self._executor is None:
+            raise RuntimeError("TradeRepository executor non initialisé.")
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, fn, *args)
+
+    def _init_sync(self) -> None:
+        if self._conn is not None:
+            return
+        if self._sqlite_path != ":memory:":
+            Path(self._sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            self._sqlite_path,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        mode_row = conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
+        ensure_trading_state_schema(conn)
+        self._conn = conn
+        mode = str(mode_row[0]).lower() if mode_row else "unknown"
+        logger.info("TradeRepository SQLite initialisé (mode=%s, path=%s).", mode, self._sqlite_path)
+
+    async def initialize(self) -> None:
+        """Initialise la connexion SQLite WAL et garantit le schéma non destructif."""
+        async with self._db_lock:
+            if self._conn is not None:
+                return
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite-trades")
+            await self._run_db(self._init_sync)
+
+    async def _ensure_initialized(self) -> None:
+        if self._conn is None:
+            await self.initialize()
+
+    def _close_sync(self) -> None:
+        if self._conn is not None:
+            if self._conn.in_transaction:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            self._conn.close()
+            self._conn = None
+
+    async def close(self) -> None:
+        """Ferme proprement la connexion SQLite et son exécuteur."""
+        async with self._db_lock:
+            if self._conn is not None and self._executor is not None:
+                await self._run_db(self._close_sync)
+            if self._executor is not None:
+                self._executor.shutdown(wait=True)
+                self._executor = None
 
     # ==========================================================
-    # Conversion
+    # Sérialisation & Désérialisation SQLite
     # ==========================================================
 
-    def _to_record(
+    @staticmethod
+    def _serialize_strategy(strategy: Strategy) -> tuple[str, str]:
+        strat_dict = asdict(strategy)
+        return str(strategy.name), json.dumps(strat_dict, ensure_ascii=False)
+
+    @staticmethod
+    def _deserialize_strategy(name_raw: str | None, json_raw: str | None) -> Strategy:
+        if json_raw:
+            data = json.loads(json_raw)
+            if isinstance(data, dict):
+                return Strategy(**data)
+        name = str(name_raw or "Strategy_1")
+        for strat in STRATEGIES:
+            if strat.name == name or strat.code == name.lower():
+                return strat
+        return Strategy(
+            id=99,
+            code=name.lower(),
+            name=name,
+            description="Reconstruit depuis SQLite",
+        )
+
+    @staticmethod
+    def _serialize_timeframe_profile(tf_profile: TimeframeProfile | None) -> tuple[str | None, str | None]:
+        if tf_profile is None:
+            return None, None
+        tf_dict = asdict(tf_profile)
+        return str(tf_profile.name), json.dumps(tf_dict, ensure_ascii=False)
+
+    @staticmethod
+    def _deserialize_timeframe_profile(
+        name_raw: str | None,
+        json_raw: str | None,
+    ) -> TimeframeProfile | None:
+        if json_raw is None and name_raw is None:
+            return None
+        if json_raw:
+            data = json.loads(json_raw)
+            if isinstance(data, dict):
+                return TimeframeProfile(**data)
+        name = str(name_raw)
+        for tfp in TIMEFRAME_PROFILES:
+            if tfp.name == name:
+                return tfp
+        return TimeframeProfile(id=99, name=name, htf="1h", ltf="5m")
+
+    @staticmethod
+    def _serialize_risk_profile(risk_profile: RiskProfile) -> str:
+        rp_dict = asdict(risk_profile)
+        if isinstance(rp_dict.get("type"), Enum):
+            rp_dict["type"] = rp_dict["type"].value
+        return json.dumps(rp_dict, ensure_ascii=False)
+
+    @staticmethod
+    def _deserialize_risk_profile(json_raw: str) -> RiskProfile:
+        rp_dict = json.loads(json_raw)
+        if "type" in rp_dict and isinstance(rp_dict["type"], str):
+            rp_dict["type"] = RiskType(rp_dict["type"])
+        return RiskProfile(**rp_dict)
+
+    def _build_row_params(
         self,
+        *,
         trade: Trade,
+        trade_id: str,
+        client_trade_uid: str,
+        created_at_dt: datetime,
+        updated_at_dt: datetime,
     ) -> dict[str, Any]:
-        """
-        Convertit un Trade vers un enregistrement Supabase sérialisable.
-        """
-        record = asdict(trade)
-        record["slot_id"] = trade.slot.slot_id
-        record["trading_mode"] = trade.slot.trading_mode.value
-        record.pop("slot", None)
-
-        # Enums
-        if isinstance(trade.side, Enum):
-            record["side"] = trade.side.value
-        if isinstance(trade.status, Enum):
-            record["status"] = trade.status.value
-
-        # Strategy
-        if hasattr(trade.strategy, "name"):
-            record["strategy"] = trade.strategy.name
-
-        # TimeframeProfile
-        if hasattr(trade.timeframe_profile, "name"):
-            record["timeframe_profile"] = trade.timeframe_profile.name
-
-        # RiskProfile Enum conversion
-        if isinstance(record.get("risk_profile"), dict) and "type" in record["risk_profile"]:
-            typ = record["risk_profile"]["type"]
-            if isinstance(typ, Enum):
-                record["risk_profile"]["type"] = typ.value
-
-        # Decimals, Datetimes, Timedeltas -> types JSON compatibles
-        for key, val in list(record.items()):
-            if isinstance(val, Decimal):
-                record[key] = float(val)
-            elif isinstance(val, datetime):
-                record[key] = val.isoformat()
-            elif isinstance(val, timedelta):
-                record[key] = val.total_seconds()
-
-        # Omettre la clé id si None pour permettre la génération PostgreSQL (gen_random_uuid)
-        if record.get("id") is None:
-            record.pop("id", None)
-
-        return record
-
-    def _from_record(
-        self,
-        record: dict[str, Any],
-    ) -> Trade:
-        """
-        Reconstruit un objet métier Trade depuis un enregistrement Supabase.
-        """
-        data = record.copy()
-
-        slot_id = data.pop("slot_id", None)
+        if trade.slot is None:
+            raise ValueError("trade.slot est obligatoire.")
+        slot_id = str(trade.slot.slot_id).strip()
         if not slot_id:
-            raise RuntimeError("Champ 'slot_id' manquant dans l'enregistrement Supabase.")
+            raise ValueError("trade.slot.slot_id est vide.")
+        trading_mode = trade.slot.trading_mode.value
 
-        trading_mode_value = data.pop("trading_mode", None)
+        side_val = trade.side.value if isinstance(trade.side, Enum) else str(trade.side).strip().upper()
+        status_val = trade.status.value if isinstance(trade.status, Enum) else str(trade.status).strip().upper()
+
+        strat_name, strat_json = self._serialize_strategy(trade.strategy)
+        tf_name, tf_json = self._serialize_timeframe_profile(trade.timeframe_profile)
+        cap_json = json.dumps(asdict(trade.capital_profile), ensure_ascii=False)
+        risk_json = self._serialize_risk_profile(trade.risk_profile)
+        lev_json = json.dumps(asdict(trade.leverage_profile), ensure_ascii=False)
+
+        trailing_flag = 1 if bool(getattr(trade, "Trailing_activated", False)) else 0
+        be_flag = 1 if bool(getattr(trade, "is_be_reached", False)) else 0
+
+        analysis_sec = (
+            float(trade.analysis_time.total_seconds())
+            if isinstance(trade.analysis_time, timedelta)
+            else None
+        )
+        execution_sec = (
+            float(trade.execution_time.total_seconds())
+            if isinstance(trade.execution_time, timedelta)
+            else None
+        )
+
+        return {
+            "id": trade_id,
+            "client_trade_uid": client_trade_uid,
+            "slot_id": slot_id,
+            "trading_mode": trading_mode,
+            "symbol": str(trade.symbol).strip(),
+            "side": side_val,
+            "status": status_val,
+            "strategy_name": strat_name,
+            "strategy_json": strat_json,
+            "timeframe_profile_name": tf_name,
+            "timeframe_profile_json": tf_json,
+            "capital_profile_json": cap_json,
+            "risk_profile_json": risk_json,
+            "leverage_profile_json": lev_json,
+            "entry_price": _dec_to_text(trade.entry_price, field_name="entry_price", required=True),
+            "quantity": _dec_to_text(trade.quantity, field_name="quantity", required=True),
+            "initial_stop_loss": _dec_to_text(trade.initial_stop_loss, field_name="initial_stop_loss", required=False),
+            "stop_loss": _dec_to_text(trade.stop_loss, field_name="stop_loss", required=True),
+            "take_profit": _dec_to_text(trade.take_profit, field_name="take_profit", required=True),
+            "exit_price": _dec_to_text(trade.exit_price, field_name="exit_price"),
+            "pnl": _dec_to_text(trade.pnl, field_name="pnl"),
+            "gross_pnl": _dec_to_text(trade.gross_pnl, field_name="gross_pnl"),
+            "net_pnl": _dec_to_text(trade.net_pnl, field_name="net_pnl"),
+            "pnl_percent": _dec_to_text(trade.pnl_percent, field_name="pnl_percent"),
+            "roe_percent": _dec_to_text(trade.roe_percent, field_name="roe_percent"),
+            "reward_risk_ratio": _dec_to_text(trade.reward_risk_ratio, field_name="reward_risk_ratio"),
+            "entry_fee": _dec_to_text(trade.entry_fee, field_name="entry_fee"),
+            "exit_fee": _dec_to_text(trade.exit_fee, field_name="exit_fee"),
+            "fees": _dec_to_text(trade.fees, field_name="fees"),
+            "slippage": _dec_to_text(trade.slippage, field_name="slippage"),
+            "is_be_reached": be_flag,
+            "Trailing_activated": trailing_flag,
+            "last_swing_sl": _dec_to_text(trade.last_swing_sl, field_name="last_swing_sl"),
+            "exit_reason": trade.exit_reason,
+            "pnl_source": trade.pnl_source,
+            "exchange_order_id": trade.exchange_order_id,
+            "exchange_close_order_id": trade.exchange_close_order_id,
+            "exchange_position_id": trade.exchange_position_id,
+            "analysis_time_sec": analysis_sec,
+            "execution_time_sec": execution_sec,
+            "created_at": _dt_to_iso(created_at_dt),
+            "closed_at": _dt_to_iso(trade.closed_at),
+            "updated_at": _dt_to_iso(updated_at_dt),
+        }
+
+    def _from_row(self, row: sqlite3.Row) -> Trade:
+        slot_id = row["slot_id"]
+        if not slot_id:
+            raise RuntimeError("Champ 'slot_id' manquant dans l'enregistrement SQLite trades.")
+
+        trading_mode_value = row["trading_mode"]
         if not trading_mode_value:
-            raise RuntimeError("Champ 'trading_mode' manquant dans l'enregistrement Supabase.")
+            raise RuntimeError("Champ 'trading_mode' manquant dans l'enregistrement SQLite trades.")
 
         try:
             trading_environment = TradingEnvironment(trading_mode_value)
         except ValueError as exc:
             raise RuntimeError(
-                f"TradingEnvironment invalide dans Supabase : '{trading_mode_value}'."
+                f"TradingEnvironment invalide dans SQLite trades : '{trading_mode_value}'."
             ) from exc
 
         try:
             from core.slot_registry import get_slot
+
             slot = get_slot(slot_id)
         except KeyError as exc:
-            raise RuntimeError(f"Slot inconnu dans Supabase : '{slot_id}'.") from exc
+            raise RuntimeError(f"Slot inconnu dans SQLite trades : '{slot_id}'.") from exc
 
         if trading_environment is not slot.trading_mode:
             raise RuntimeError(
                 f"Incohérence entre le slot '{slot_id}' ({slot.trading_mode.value}) "
-                f"et son environnement dans Supabase ({trading_environment.value})."
+                f"et son environnement dans SQLite trades ({trading_environment.value})."
             )
 
-        # Enums
-        if "side" in data and isinstance(data["side"], str):
-            data["side"] = TradeSide(data["side"])
+        raw_status = str(row["status"]).strip().upper()
+        if raw_status == "CANCELLED":
+            raw_status = TradeStatus.CANCELED.value
+        status = TradeStatus(raw_status)
+        side = TradeSide(str(row["side"]).strip().upper())
 
-        if "status" in data and isinstance(data["status"], str):
-            data["status"] = TradeStatus(data["status"])
-
-        # Strategy
-        if "strategy" in data and isinstance(data["strategy"], str):
-            found_strat = None
-            for strat in STRATEGIES:
-                if strat.name == data["strategy"]:
-                    found_strat = strat
-                    break
-            data["strategy"] = found_strat or Strategy(
-                id=99,
-                code=data["strategy"].lower(),
-                name=data["strategy"],
-                description="Reconstruit depuis Supabase",
-            )
-        elif "strategy" in data and isinstance(data["strategy"], dict):
-            data["strategy"] = Strategy(**data["strategy"])
-
-        # TimeframeProfile
-        if "timeframe_profile" in data and isinstance(data["timeframe_profile"], str):
-            found_tfp = None
-            for tfp in TIMEFRAME_PROFILES:
-                if tfp.name == data["timeframe_profile"]:
-                    found_tfp = tfp
-                    break
-            data["timeframe_profile"] = found_tfp or TimeframeProfile(
-                id=99,
-                name=data["timeframe_profile"],
-                htf="1h",
-                ltf="5m",
-            )
-        elif "timeframe_profile" in data and isinstance(data["timeframe_profile"], dict):
-            data["timeframe_profile"] = TimeframeProfile(**data["timeframe_profile"])
-
-        # Profiles
-        if "capital_profile" in data and isinstance(data["capital_profile"], dict):
-            data["capital_profile"] = CapitalProfile(**data["capital_profile"])
-
-        if "risk_profile" in data and isinstance(data["risk_profile"], dict):
-            rp_dict = data["risk_profile"].copy()
-            if "type" in rp_dict and isinstance(rp_dict["type"], str):
-                rp_dict["type"] = RiskType(rp_dict["type"])
-            data["risk_profile"] = RiskProfile(**rp_dict)
-
-        if "leverage_profile" in data and isinstance(data["leverage_profile"], dict):
-            data["leverage_profile"] = LeverageProfile(**data["leverage_profile"])
-
-        # Decimals
-        decimal_fields = (
-            "entry_price",
-            "quantity",
-            "initial_stop_loss",
-            "stop_loss",
-            "take_profit",
-            "exit_price",
-            "pnl",
-            "gross_pnl",
-            "net_pnl",
-            "pnl_percent",
-            "roe_percent",
-            "reward_risk_ratio",
-            "entry_fee",
-            "exit_fee",
-            "fees",
-            "slippage",
-            "last_swing_sl",
+        strategy = self._deserialize_strategy(row["strategy_name"], row["strategy_json"])
+        timeframe_profile = self._deserialize_timeframe_profile(
+            row["timeframe_profile_name"],
+            row["timeframe_profile_json"],
         )
-        for field in decimal_fields:
-            if field in data and data[field] is not None and not isinstance(data[field], Decimal):
-                data[field] = Decimal(str(data[field]))
+        capital_profile = CapitalProfile(**json.loads(row["capital_profile_json"]))
+        risk_profile = self._deserialize_risk_profile(row["risk_profile_json"])
+        leverage_profile = LeverageProfile(**json.loads(row["leverage_profile_json"]))
 
-        # Datetimes (normalisés UTC)
-        for dt_field in ("created_at", "closed_at"):
-            if dt_field in data and isinstance(data[dt_field], str):
-                dt_val = datetime.fromisoformat(data[dt_field])
-                if dt_val.tzinfo is None:
-                    from datetime import timezone
-                    dt_val = dt_val.replace(tzinfo=timezone.utc)
-                data[dt_field] = dt_val
+        entry_price = _text_to_dec(row["entry_price"])
+        quantity = _text_to_dec(row["quantity"])
+        stop_loss = _text_to_dec(row["stop_loss"])
+        take_profit = _text_to_dec(row["take_profit"])
+        if entry_price is None or quantity is None or stop_loss is None or take_profit is None:
+            raise RuntimeError(f"Champs Decimal obligatoires manquants pour le trade id='{row['id']}'.")
 
-        # Timedeltas
-        if "analysis_time" in data and isinstance(data["analysis_time"], (int, float)):
-            data["analysis_time"] = timedelta(seconds=data["analysis_time"])
-        if "execution_time" in data and isinstance(data["execution_time"], (int, float)):
-            data["execution_time"] = timedelta(seconds=data["execution_time"])
+        initial_sl = _text_to_dec(row["initial_stop_loss"], default=stop_loss)
+        assert initial_sl is not None
+
+        slippage_val = _text_to_dec(row["slippage"], default=Decimal("0"))
+        assert slippage_val is not None
+
+        analysis_td = (
+            timedelta(seconds=float(row["analysis_time_sec"]))
+            if row["analysis_time_sec"] is not None
+            else None
+        )
+        execution_td = (
+            timedelta(seconds=float(row["execution_time_sec"]))
+            if row["execution_time_sec"] is not None
+            else None
+        )
 
         return Trade(
+            id=str(row["id"]),
+            client_trade_uid=str(row["client_trade_uid"]) if row["client_trade_uid"] else None,
             slot=slot,
-            **data,
+            symbol=str(row["symbol"]),
+            strategy=strategy,
+            timeframe_profile=timeframe_profile,  # type: ignore[arg-type]
+            side=side,
+            status=status,
+            entry_price=entry_price,
+            quantity=quantity,
+            initial_stop_loss=initial_sl,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            capital_profile=capital_profile,
+            risk_profile=risk_profile,
+            leverage_profile=leverage_profile,
+            exit_price=_text_to_dec(row["exit_price"]),
+            pnl=_text_to_dec(row["pnl"]),
+            gross_pnl=_text_to_dec(row["gross_pnl"]),
+            net_pnl=_text_to_dec(row["net_pnl"]),
+            pnl_percent=_text_to_dec(row["pnl_percent"]),
+            roe_percent=_text_to_dec(row["roe_percent"]),
+            reward_risk_ratio=_text_to_dec(row["reward_risk_ratio"]),
+            entry_fee=_text_to_dec(row["entry_fee"]),
+            exit_fee=_text_to_dec(row["exit_fee"]),
+            fees=_text_to_dec(row["fees"]),
+            slippage=slippage_val,
+            exit_reason=row["exit_reason"],
+            pnl_source=row["pnl_source"],
+            exchange_order_id=row["exchange_order_id"],
+            exchange_close_order_id=row["exchange_close_order_id"],
+            exchange_position_id=row["exchange_position_id"],
+            is_be_reached=bool(int(row["is_be_reached"])),
+            last_swing_sl=_text_to_dec(row["last_swing_sl"]),
+            analysis_time=analysis_td,
+            execution_time=execution_td,
+            created_at=_iso_to_dt(row["created_at"]),
+            closed_at=_iso_to_dt(row["closed_at"]),
         )
 
     # ==========================================================
-    # CRUD & Persistance Non-Bloquante
+    # Opérations synchrones transactionnelles (exécutées dans le ThreadPool)
+    # ==========================================================
+
+    def _create_sync(
+        self,
+        params: dict[str, Any],
+    ) -> None:
+        conn = self._require_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                INSERT INTO trades (
+                    id, client_trade_uid, slot_id, trading_mode, symbol, side, status,
+                    strategy_name, strategy_json, timeframe_profile_name, timeframe_profile_json,
+                    capital_profile_json, risk_profile_json, leverage_profile_json,
+                    entry_price, quantity, initial_stop_loss, stop_loss, take_profit,
+                    exit_price, pnl, gross_pnl, net_pnl, pnl_percent, roe_percent,
+                    reward_risk_ratio, entry_fee, exit_fee, fees, slippage,
+                    is_be_reached, Trailing_activated, last_swing_sl,
+                    exit_reason, pnl_source,
+                    exchange_order_id, exchange_close_order_id, exchange_position_id,
+                    analysis_time_sec, execution_time_sec,
+                    created_at, closed_at, updated_at
+                ) VALUES (
+                    :id, :client_trade_uid, :slot_id, :trading_mode, :symbol, :side, :status,
+                    :strategy_name, :strategy_json, :timeframe_profile_name, :timeframe_profile_json,
+                    :capital_profile_json, :risk_profile_json, :leverage_profile_json,
+                    :entry_price, :quantity, :initial_stop_loss, :stop_loss, :take_profit,
+                    :exit_price, :pnl, :gross_pnl, :net_pnl, :pnl_percent, :roe_percent,
+                    :reward_risk_ratio, :entry_fee, :exit_fee, :fees, :slippage,
+                    :is_be_reached, :Trailing_activated, :last_swing_sl,
+                    :exit_reason, :pnl_source,
+                    :exchange_order_id, :exchange_close_order_id, :exchange_position_id,
+                    :analysis_time_sec, :execution_time_sec,
+                    :created_at, :closed_at, :updated_at
+                )
+                """,
+                params,
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    def _update_sync(self, trade: Trade, trade_id: str, now_dt: datetime) -> tuple[str, datetime]:
+        conn = self._require_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = conn.execute(
+                "SELECT client_trade_uid, created_at FROM trades WHERE id = ?",
+                (trade_id,),
+            ).fetchone()
+            if existing is None:
+                conn.execute("ROLLBACK")
+                raise RuntimeError(
+                    f"Échec de mise à jour : aucun trade trouvé avec l'id '{trade_id}' dans SQLite."
+                )
+
+            resolved_uid = (
+                str(trade.client_trade_uid).strip()
+                if getattr(trade, "client_trade_uid", None) and str(trade.client_trade_uid).strip()
+                else str(existing["client_trade_uid"])
+            )
+            resolved_created = (
+                _normalize_utc(trade.created_at)
+                or _iso_to_dt(existing["created_at"])
+                or now_dt
+            )
+            params = self._build_row_params(
+                trade=trade,
+                trade_id=trade_id,
+                client_trade_uid=resolved_uid,
+                created_at_dt=resolved_created,
+                updated_at_dt=now_dt,
+            )
+            cur = conn.execute(
+                """
+                UPDATE trades SET
+                    client_trade_uid = :client_trade_uid,
+                    slot_id = :slot_id,
+                    trading_mode = :trading_mode,
+                    symbol = :symbol,
+                    side = :side,
+                    status = :status,
+                    strategy_name = :strategy_name,
+                    strategy_json = :strategy_json,
+                    timeframe_profile_name = :timeframe_profile_name,
+                    timeframe_profile_json = :timeframe_profile_json,
+                    capital_profile_json = :capital_profile_json,
+                    risk_profile_json = :risk_profile_json,
+                    leverage_profile_json = :leverage_profile_json,
+                    entry_price = :entry_price,
+                    quantity = :quantity,
+                    initial_stop_loss = :initial_stop_loss,
+                    stop_loss = :stop_loss,
+                    take_profit = :take_profit,
+                    exit_price = :exit_price,
+                    pnl = :pnl,
+                    gross_pnl = :gross_pnl,
+                    net_pnl = :net_pnl,
+                    pnl_percent = :pnl_percent,
+                    roe_percent = :roe_percent,
+                    reward_risk_ratio = :reward_risk_ratio,
+                    entry_fee = :entry_fee,
+                    exit_fee = :exit_fee,
+                    fees = :fees,
+                    slippage = :slippage,
+                    is_be_reached = :is_be_reached,
+                    Trailing_activated = :Trailing_activated,
+                    last_swing_sl = :last_swing_sl,
+                    exit_reason = :exit_reason,
+                    pnl_source = :pnl_source,
+                    exchange_order_id = :exchange_order_id,
+                    exchange_close_order_id = :exchange_close_order_id,
+                    exchange_position_id = :exchange_position_id,
+                    analysis_time_sec = :analysis_time_sec,
+                    execution_time_sec = :execution_time_sec,
+                    created_at = :created_at,
+                    closed_at = :closed_at,
+                    updated_at = :updated_at
+                WHERE id = :id
+                """,
+                params,
+            )
+            if cur.rowcount == 0:
+                conn.execute("ROLLBACK")
+                raise RuntimeError(
+                    f"Échec de mise à jour : aucun trade trouvé avec l'id '{trade_id}' dans SQLite."
+                )
+            conn.execute("COMMIT")
+            return resolved_uid, resolved_created
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    def _get_sync(self, trade_id: str) -> sqlite3.Row | None:
+        conn = self._require_conn()
+        return conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
+
+    def _get_open_for_slot_sync(self, slot_id: str) -> list[sqlite3.Row]:
+        conn = self._require_conn()
+        return conn.execute(
+            "SELECT * FROM trades WHERE slot_id = ? AND status = ? ORDER BY created_at ASC, rowid ASC",
+            (slot_id, TradeStatus.OPEN.value),
+        ).fetchall()
+
+    def _open_trades_sync(self) -> list[sqlite3.Row]:
+        conn = self._require_conn()
+        return conn.execute(
+            "SELECT * FROM trades WHERE status = ? ORDER BY created_at ASC, rowid ASC",
+            (TradeStatus.OPEN.value,),
+        ).fetchall()
+
+    def _all_sync(self) -> list[sqlite3.Row]:
+        conn = self._require_conn()
+        return conn.execute(
+            "SELECT * FROM trades ORDER BY created_at ASC, rowid ASC"
+        ).fetchall()
+
+    def _delete_sync(self, trade_id: str) -> None:
+        conn = self._require_conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DELETE FROM trades WHERE id = ?", (trade_id,))
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    def _count_executed_for_slot_sync(self, slot_id: str) -> int:
+        conn = self._require_conn()
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM trades WHERE slot_id = ? AND status IN (?, ?)",
+            (slot_id, TradeStatus.OPEN.value, TradeStatus.CLOSED.value),
+        ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def _get_closed_sync(
+        self,
+        trading_mode_val: str | None,
+        limit: int | None,
+        offset: int,
+    ) -> list[sqlite3.Row]:
+        conn = self._require_conn()
+        clauses = ["status = ?"]
+        args: list[Any] = [TradeStatus.CLOSED.value]
+        if trading_mode_val is not None:
+            clauses.append("trading_mode = ?")
+            args.append(trading_mode_val)
+
+        where_sql = " AND ".join(clauses)
+        order_sql = "ORDER BY COALESCE(closed_at, created_at) DESC, rowid DESC, id DESC"
+        safe_offset = max(0, int(offset))
+
+        if limit is not None:
+            safe_limit = max(1, int(limit))
+            sql = f"SELECT * FROM trades WHERE {where_sql} {order_sql} LIMIT ? OFFSET ?"
+            args.extend([safe_limit, safe_offset])
+        elif safe_offset > 0:
+            sql = f"SELECT * FROM trades WHERE {where_sql} {order_sql} LIMIT -1 OFFSET ?"
+            args.append(safe_offset)
+        else:
+            sql = f"SELECT * FROM trades WHERE {where_sql} {order_sql}"
+
+        return conn.execute(sql, tuple(args)).fetchall()
+
+    def _get_realized_pnl_sync(self, trading_mode_val: str | None) -> float:
+        conn = self._require_conn()
+        if trading_mode_val is not None:
+            rows = conn.execute(
+                "SELECT net_pnl, pnl FROM trades WHERE status = ? AND trading_mode = ?",
+                (TradeStatus.CLOSED.value, trading_mode_val),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT net_pnl, pnl FROM trades WHERE status = ?",
+                (TradeStatus.CLOSED.value,),
+            ).fetchall()
+
+        total = Decimal("0")
+        for r in rows:
+            raw = r["net_pnl"] if r["net_pnl"] is not None else r["pnl"]
+            if raw is not None and str(raw).strip() != "":
+                total += Decimal(str(raw).strip())
+        return float(total)
+
+    def _exists_sync(self, trade_id: str) -> bool:
+        conn = self._require_conn()
+        row = conn.execute("SELECT 1 FROM trades WHERE id = ?", (trade_id,)).fetchone()
+        return row is not None
+
+    # ==========================================================
+    # API Publique Asynchrone (Signatures 100 % Compatibles)
     # ==========================================================
 
     async def create(
@@ -268,13 +875,8 @@ class TradeRepository:
         trade: Trade,
     ) -> Trade:
         """
-        Enregistre un nouveau trade dans Supabase.
-        Récupère l'identifiant généré par la base de données et l'affecte
-        à l'objet Trade en mémoire de manière non-bloquante.
-
-        Raises:
-            ValueError: Si le trade possède déjà un identifiant ou est invalide.
-            RuntimeError: Si l'insertion échoue, retourne une réponse vide ou invalide.
+        Enregistre un nouveau trade DEMO dans SQLite WAL (`data/trading_state.db`).
+        N'affecte `trade.id` en mémoire qu'après réussite complète du `COMMIT` SQLite.
         """
         if trade.id is not None and str(trade.id).strip():
             raise ValueError(
@@ -282,108 +884,49 @@ class TradeRepository:
                 "Pour modifier un trade existant, utilisez update()."
             )
         self._assert_not_paper(trade)
+        await self._ensure_initialized()
 
-        if getattr(trade, "client_trade_uid", None) is None:
-            from uuid import uuid4
-            trade.client_trade_uid = str(uuid4())
+        generated_id = str(uuid4())
+        existing_uid = getattr(trade, "client_trade_uid", None)
+        candidate_uid = (
+            str(existing_uid).strip()
+            if existing_uid is not None and str(existing_uid).strip()
+            else str(uuid4())
+        )
+        now_dt = _utc_now()
+        created_dt = _normalize_utc(trade.created_at) or now_dt
 
-        record = self._to_record(trade)
-        record.pop("id", None)
-
-        outbox_event_id: str | None = None
-        if self._outbox is not None:
-            try:
-                outbox_event_id = await self._outbox.enqueue_event(
-                    client_trade_uid=trade.client_trade_uid,
-                    trading_mode=trade.slot.trading_mode.value,
-                    event_type="CREATE",
-                    payload={"trade_record": record},
-                )
-            except Exception as ob_exc:
-                logger.error("[TradeRepository] Échec écriture Outbox CREATE : %s", ob_exc)
+        params = self._build_row_params(
+            trade=trade,
+            trade_id=generated_id,
+            client_trade_uid=candidate_uid,
+            created_at_dt=created_dt,
+            updated_at_dt=now_dt,
+        )
 
         trade_label = f"[{trade.symbol} {getattr(trade.side, 'value', trade.side)}]"
         try:
-            query = (
-                SUPABASE.client
-                .table(self._table)
-                .insert(record)
-            )
-            result = await asyncio.to_thread(query.execute)
+            async with self._db_lock:
+                await self._run_db(self._create_sync, params)
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(
+                f"Violation d'intégrité ou doublon SQLite lors de la création du trade {trade_label} : {exc}"
+            ) from exc
         except Exception as exc:
-            err_str = str(exc)
-            if "PGRST204" in err_str or "does not exist" in err_str or "Could not find" in err_str:
-                fallback_record = {
-                    k: v for k, v in record.items()
-                    if k not in _OPTIONAL_E5A_COLUMNS
-                }
-                try:
-                    result = await asyncio.to_thread(
-                        SUPABASE.client.table(self._table).insert(fallback_record).execute
-                    )
-                except Exception as exc2:
-                    if outbox_event_id is not None and self._outbox is not None:
-                        await self._outbox.mark_retry(event_id=outbox_event_id, error=str(exc2), backoff_sec=self._outbox_initial_backoff_sec)
-                        logger.warning("[TradeRepository] Création différée via Outbox (%s) : %s", trade_label, exc2)
-                        return trade
-                    raise RuntimeError(
-                        f"Erreur réseau ou Supabase lors de la création du trade {trade_label} : {exc2}"
-                    ) from exc2
-            else:
-                if outbox_event_id is not None and self._outbox is not None:
-                    await self._outbox.mark_retry(event_id=outbox_event_id, error=str(exc), backoff_sec=self._outbox_initial_backoff_sec)
-                    logger.warning("[TradeRepository] Création différée via Outbox (%s) : %s", trade_label, exc)
-                    return trade
-                raise RuntimeError(
-                    f"Erreur réseau ou Supabase lors de la création du trade {trade_label} : {exc}"
-                ) from exc
-
-        if result is None or getattr(result, "data", None) is None:
             raise RuntimeError(
-                f"Échec de création du trade {trade_label} : aucune donnée reçue de Supabase."
-            )
+                f"Erreur SQLite lors de la création du trade {trade_label} : {exc}"
+            ) from exc
 
-        if not isinstance(result.data, list) or len(result.data) == 0:
-            raise RuntimeError(
-                f"Échec de création du trade {trade_label} : réponse vide retournée par Supabase "
-                "(aucun enregistrement inséré)."
-            )
-
-        row = result.data[0]
-        if not isinstance(row, dict) or "id" not in row or not row["id"]:
-            raise RuntimeError(
-                f"Échec de création du trade {trade_label} : l'identifiant 'id' est manquant "
-                "ou invalide dans la réponse Supabase."
-            )
-
-        generated_id = str(row["id"]).strip()
-        if not generated_id:
-            raise RuntimeError(
-                f"Échec de création du trade {trade_label} : l'identifiant retourné est vide."
-            )
-
-        # Affectation formelle de l'identifiant confirmé par la base à l'objet métier
+        # Affectation en mémoire uniquement APRÈS validation du COMMIT SQLite
         trade.id = generated_id
-
-        if outbox_event_id is not None and self._outbox is not None:
-            try:
-                await self._outbox.mark_synced(
-                    event_id=outbox_event_id,
-                    client_trade_uid=trade.client_trade_uid,
-                    supabase_trade_id=generated_id,
-                )
-            except Exception:
-                pass
-
-        # Synchronisation éventuelle de created_at si généré côté base
-        if trade.created_at is None and row.get("created_at"):
-            try:
-                trade.created_at = datetime.fromisoformat(row["created_at"])
-            except Exception:
-                pass
+        trade.client_trade_uid = candidate_uid
+        if trade.created_at is None:
+            trade.created_at = created_dt
 
         logger.info(
-            f"Trade {trade_label} créé et persisté avec succès dans Supabase (id='{trade.id}')."
+            "Trade %s créé et persisté avec succès dans SQLite WAL (id='%s').",
+            trade_label,
+            trade.id,
         )
         return trade
 
@@ -393,136 +936,43 @@ class TradeRepository:
         trade: Trade,
     ) -> Trade:
         """
-        Met à jour un trade existant dans Supabase de manière non-bloquante.
-
-        Raises:
-            ValueError: Si le trade ne possède pas d'identifiant valide.
-            RuntimeError: Si la mise à jour échoue ou si aucun enregistrement ne correspond.
+        Met à jour un trade existant dans SQLite WAL de manière atomique et non bloquante.
         """
         self._assert_not_paper(trade)
-
-        if getattr(trade, "client_trade_uid", None) is None:
-            from uuid import uuid4
-            trade.client_trade_uid = str(uuid4())
-
-        # Si trade.id est absent mais l'Outbox est attachée, tenter de résoudre ou différer via Outbox
-        if (trade.id is None or not str(trade.id).strip()) and self._outbox is not None:
-            mapped_id = await self._outbox.get_mapped_trade_id(trade.client_trade_uid)
-            if mapped_id:
-                trade.id = mapped_id
-            else:
-                rec = self._to_record(trade)
-                rec.pop("id", None)
-                ev_type = "CLOSE" if trade.status == TradeStatus.CLOSED else "UPDATE"
-                j_rec = self._to_journal_record(trade) if trade.status == TradeStatus.CLOSED else {}
-                await self._outbox.enqueue_event(
-                    client_trade_uid=trade.client_trade_uid,
-                    trading_mode=trade.slot.trading_mode.value,
-                    event_type=ev_type,
-                    payload={"trade_record": rec, "journal_record": j_rec},
-                )
-                return trade
-
         if trade.id is None or not str(trade.id).strip():
             raise ValueError(
                 "Impossible de mettre à jour un trade sans identifiant ('trade.id' manquant ou vide)."
             )
+        await self._ensure_initialized()
 
         trade_id = str(trade.id).strip()
-        record = self._to_record(trade)
-        # Ne pas muter la clé primaire dans le payload de mise à jour
-        record.pop("id", None)
-
-        outbox_event_id: str | None = None
-        if self._outbox is not None:
-            try:
-                ev_type = "CLOSE" if trade.status == TradeStatus.CLOSED else "UPDATE"
-                j_rec = self._to_journal_record(trade) if trade.status == TradeStatus.CLOSED else {}
-                outbox_event_id = await self._outbox.enqueue_event(
-                    client_trade_uid=trade.client_trade_uid,
-                    trading_mode=trade.slot.trading_mode.value,
-                    event_type=ev_type,
-                    payload={"trade_record": record, "journal_record": j_rec, "source_trade_id": trade_id},
-                    supabase_trade_id=trade_id,
-                )
-            except Exception as ob_exc:
-                logger.error("[TradeRepository] Échec écriture Outbox %s : %s", ev_type, ob_exc)
+        now_dt = _utc_now()
 
         try:
-            query = (
-                SUPABASE.client
-                .table(self._table)
-                .update(record)
-                .eq("id", trade_id)
-            )
-            result = await asyncio.to_thread(query.execute)
+            async with self._db_lock:
+                resolved_uid, resolved_created = await self._run_db(
+                    self._update_sync,
+                    trade,
+                    trade_id,
+                    now_dt,
+                )
+        except RuntimeError:
+            raise
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(
+                f"Violation d'intégrité SQLite lors de la mise à jour du trade id='{trade_id}' : {exc}"
+            ) from exc
         except Exception as exc:
-            err_str = str(exc)
-            if "PGRST204" in err_str or "does not exist" in err_str or "Could not find" in err_str:
-                fallback_record = {
-                    k: v for k, v in record.items()
-                    if k not in _OPTIONAL_E5A_COLUMNS
-                }
-                try:
-                    result = await asyncio.to_thread(
-                        SUPABASE.client.table(self._table).update(fallback_record).eq("id", trade_id).execute
-                    )
-                except Exception as exc2:
-                    if outbox_event_id is not None and self._outbox is not None:
-                        await self._outbox.mark_retry(event_id=outbox_event_id, error=str(exc2), backoff_sec=self._outbox_initial_backoff_sec)
-                        logger.warning("[TradeRepository] Mise à jour différée via Outbox (id=%s) : %s", trade_id, exc2)
-                        return trade
-                    raise RuntimeError(
-                        f"Erreur réseau ou Supabase lors de la mise à jour du trade id='{trade_id}' : {exc2}"
-                    ) from exc2
-            else:
-                if outbox_event_id is not None and self._outbox is not None:
-                    await self._outbox.mark_retry(event_id=outbox_event_id, error=str(exc), backoff_sec=self._outbox_initial_backoff_sec)
-                    logger.warning("[TradeRepository] Mise à jour différée via Outbox (id=%s) : %s", trade_id, exc)
-                    return trade
-                raise RuntimeError(
-                    f"Erreur réseau ou Supabase lors de la mise à jour du trade id='{trade_id}' : {exc}"
-                ) from exc
-
-        if result is None or getattr(result, "data", None) is None:
             raise RuntimeError(
-                f"Échec de mise à jour du trade id='{trade_id}' : aucune réponse de Supabase."
-            )
+                f"Erreur SQLite lors de la mise à jour du trade id='{trade_id}' : {exc}"
+            ) from exc
 
-        if not isinstance(result.data, list) or len(result.data) == 0:
-            raise RuntimeError(
-                f"Échec de mise à jour : aucun trade trouvé avec l'id '{trade_id}' dans Supabase."
-            )
+        if not getattr(trade, "client_trade_uid", None):
+            trade.client_trade_uid = resolved_uid
+        if trade.created_at is None:
+            trade.created_at = resolved_created
 
-        logger.debug(f"Trade id='{trade_id}' mis à jour avec succès dans Supabase.")
-
-        journal_ok = True
-        if trade.status == TradeStatus.CLOSED:
-            journal_ok = await self.upsert_trade_journal(
-                trade=trade,
-                _enqueue_on_failure=(outbox_event_id is None),
-            )
-
-        if outbox_event_id is not None and self._outbox is not None:
-            if journal_ok:
-                try:
-                    await self._outbox.mark_synced(
-                        event_id=outbox_event_id,
-                        client_trade_uid=trade.client_trade_uid,
-                        supabase_trade_id=trade_id,
-                    )
-                except Exception:
-                    pass
-            else:
-                try:
-                    await self._outbox.mark_retry(
-                        event_id=outbox_event_id,
-                        error="RPC upsert_trade_journal_safe failed",
-                        backoff_sec=self._outbox_initial_backoff_sec,
-                    )
-                except Exception:
-                    pass
-
+        logger.debug("Trade id='%s' mis à jour avec succès dans SQLite WAL.", trade_id)
         return trade
 
     async def get(
@@ -530,263 +980,98 @@ class TradeRepository:
         *,
         trade_id: str,
     ) -> Trade | None:
-        """
-        Retourne un Trade à partir de son identifiant.
-        """
+        """Retourne un Trade à partir de son identifiant, ou None s'il n'existe pas."""
         if not trade_id or not str(trade_id).strip():
             raise ValueError("trade_id invalide ou vide.")
+        await self._ensure_initialized()
 
         clean_id = str(trade_id).strip()
         try:
-            query = (
-                SUPABASE.client
-                .table(self._table)
-                .select("*")
-                .eq("id", clean_id)
-                .single()
-            )
-            result = await asyncio.to_thread(query.execute)
+            async with self._db_lock:
+                row = await self._run_db(self._get_sync, clean_id)
         except Exception as exc:
-            raise RuntimeError(
-                f"Impossible de récupérer le trade id='{clean_id}' : {exc}"
-            ) from exc
+            raise RuntimeError(f"Impossible de récupérer le trade id='{clean_id}' : {exc}") from exc
 
-        if not result or not getattr(result, "data", None):
+        if row is None:
             return None
-
-        return self._from_record(result.data)
+        return self._from_row(row)
 
     async def get_open_trades_for_slot(
         self,
         *,
         slot: Slot,
     ) -> list[Trade]:
-        """
-        Retourne toutes les positions ouvertes appartenant à un slot.
-        """
+        """Retourne toutes les positions ouvertes appartenant à un slot."""
+        await self._ensure_initialized()
         try:
-            query = (
-                SUPABASE.client
-                .table(self._table)
-                .select("*")
-                .eq("slot_id", slot.slot_id)
-                .eq("status", TradeStatus.OPEN.value)
-            )
-            result = await asyncio.to_thread(query.execute)
+            async with self._db_lock:
+                rows = await self._run_db(self._get_open_for_slot_sync, slot.slot_id)
         except Exception as exc:
             raise RuntimeError(
                 f"Impossible de récupérer les positions ouvertes du slot '{slot.slot_id}' : {exc}"
             ) from exc
-
-        return [
-            self._from_record(row)
-            for row in (result.data or [])
-        ]
+        return [self._from_row(r) for r in rows]
 
     async def get_open_trade_by_slot(
         self,
         *,
         slot: Slot,
     ) -> Trade | None:
-        """
-        Retourne la première position ouverte appartenant au slot.
-        """
+        """Retourne la première position ouverte appartenant au slot."""
         trades = await self.get_open_trades_for_slot(slot=slot)
         return trades[0] if trades else None
 
-    async def all(
-        self,
-    ) -> list[Trade]:
-        """
-        Retourne tous les trades persistés.
-        """
+    async def all(self) -> list[Trade]:
+        """Retourne tous les trades persistés."""
+        await self._ensure_initialized()
         try:
-            query = (
-                SUPABASE.client
-                .table(self._table)
-                .select("*")
-            )
-            result = await asyncio.to_thread(query.execute)
+            async with self._db_lock:
+                rows = await self._run_db(self._all_sync)
         except Exception as exc:
-            raise RuntimeError(
-                f"Impossible de récupérer tous les trades : {exc}"
-            ) from exc
-
-        return [
-            self._from_record(row)
-            for row in (result.data or [])
-        ]
+            raise RuntimeError(f"Impossible de récupérer tous les trades : {exc}") from exc
+        return [self._from_row(r) for r in rows]
 
     async def delete(
         self,
         *,
         trade_id: str,
     ) -> None:
-        """
-        Supprime un trade à partir de son identifiant.
-        """
+        """Supprime un trade à partir de son identifiant."""
         if not trade_id or not str(trade_id).strip():
             raise ValueError("trade_id invalide ou vide.")
+        await self._ensure_initialized()
 
         clean_id = str(trade_id).strip()
         try:
-            query = (
-                SUPABASE.client
-                .table(self._table)
-                .delete()
-                .eq("id", clean_id)
-            )
-            await asyncio.to_thread(query.execute)
+            async with self._db_lock:
+                await self._run_db(self._delete_sync, clean_id)
         except Exception as exc:
-            raise RuntimeError(
-                f"Impossible de supprimer le trade id='{clean_id}' : {exc}"
-            ) from exc
+            raise RuntimeError(f"Impossible de supprimer le trade id='{clean_id}' : {exc}") from exc
 
-    async def open_trades(
-        self,
-    ) -> list[Trade]:
-        """
-        Retourne toutes les positions ouvertes sur l'ensemble des slots.
-        """
+    async def open_trades(self) -> list[Trade]:
+        """Retourne toutes les positions ouvertes sur l'ensemble des slots."""
+        await self._ensure_initialized()
         try:
-            query = (
-                SUPABASE.client
-                .table(self._table)
-                .select("*")
-                .eq("status", TradeStatus.OPEN.value)
-            )
-            result = await asyncio.to_thread(query.execute)
+            async with self._db_lock:
+                rows = await self._run_db(self._open_trades_sync)
         except Exception as exc:
-            raise RuntimeError(
-                f"Impossible de récupérer les positions ouvertes : {exc}"
-            ) from exc
-
-        return [
-            self._from_record(row)
-            for row in (result.data or [])
-        ]
+            raise RuntimeError(f"Impossible de récupérer les positions ouvertes : {exc}") from exc
+        return [self._from_row(r) for r in rows]
 
     async def count_executed_trades_for_slot(
         self,
         *,
         slot: Slot,
     ) -> int:
-        """
-        Compte le nombre total de trades réellement exécutés (OPEN ou CLOSED)
-        pour un slot donné dans Supabase.
-        """
+        """Compte le nombre total de trades réellement exécutés (OPEN ou CLOSED) pour un slot."""
+        await self._ensure_initialized()
         try:
-            query = (
-                SUPABASE.client
-                .table(self._table)
-                .select("id", count="exact")
-                .eq("slot_id", slot.slot_id)
-                .in_(
-                    "status",
-                    [
-                        TradeStatus.OPEN.value,
-                        TradeStatus.CLOSED.value,
-                    ],
-                )
-            )
-            result = await asyncio.to_thread(query.execute)
+            async with self._db_lock:
+                return await self._run_db(self._count_executed_for_slot_sync, slot.slot_id)
         except Exception as exc:
             raise RuntimeError(
                 f"Impossible de compter les trades exécutés pour le slot '{slot.slot_id}' : {exc}"
             ) from exc
-
-        if result is None:
-            return 0
-
-        if getattr(result, "count", None) is not None:
-            return int(result.count)
-
-        return len(result.data) if getattr(result, "data", None) else 0
-
-    @staticmethod
-    def _to_journal_record(trade: Trade) -> dict[str, Any]:
-        """Convertit un Trade clôturé DEMO/LIVE en enregistrement pour `trade_journal`."""
-        from datetime import timezone
-
-        def _num(val: Any) -> float | None:
-            return float(val) if val is not None else None
-
-        def _dt_iso(dt: datetime | None) -> str | None:
-            if dt is None:
-                return None
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            else:
-                dt = dt.astimezone(timezone.utc)
-            return dt.isoformat()
-
-        opened_dt = trade.created_at
-        closed_dt = trade.closed_at
-        duration_sec: float | None = None
-        if opened_dt is not None and closed_dt is not None:
-            o = opened_dt.replace(tzinfo=timezone.utc) if opened_dt.tzinfo is None else opened_dt.astimezone(timezone.utc)
-            c = closed_dt.replace(tzinfo=timezone.utc) if closed_dt.tzinfo is None else closed_dt.astimezone(timezone.utc)
-            duration_sec = max(0.0, (c - o).total_seconds())
-
-        net_val = getattr(trade, "net_pnl", None)
-        if net_val is None and getattr(trade, "pnl_source", None) == "EXCHANGE_CONFIRMED":
-            net_val = trade.pnl
-        gross_val = getattr(trade, "gross_pnl", None)
-        ref_pnl = net_val if net_val is not None else (trade.pnl if trade.pnl is not None else gross_val)
-        result_label: str | None = None
-        if ref_pnl is not None:
-            ref_d = Decimal(str(ref_pnl))
-            if ref_d > Decimal("0"):
-                result_label = "WIN"
-            elif ref_d < Decimal("0"):
-                result_label = "LOSS"
-            else:
-                result_label = "BREAKEVEN"
-
-        lev_val = getattr(getattr(trade, "leverage_profile", None), "value", None)
-        if lev_val is None:
-            lev_val = getattr(getattr(trade, "leverage_profile", None), "max_leverage", None)
-
-        strat_name = getattr(getattr(trade, "strategy", None), "name", None)
-        now_iso = datetime.now(timezone.utc).isoformat()
-
-        return {
-            "trading_mode": trade.slot.trading_mode.value,
-            "source_trade_id": str(trade.id).strip() if trade.id is not None else "",
-            "slot_id": trade.slot.slot_id,
-            "exchange": "BYBIT",
-            "market_type": "FUTURES",
-            "symbol": trade.symbol,
-            "side": trade.side.value if isinstance(trade.side, Enum) else str(trade.side),
-            "strategy": strat_name,
-            "entry_price": float(trade.entry_price),
-            "exit_price": _num(trade.exit_price),
-            "quantity": float(trade.quantity),
-            "leverage": int(lev_val) if lev_val is not None else None,
-            "initial_stop_loss": _num(trade.initial_stop_loss),
-            "final_stop_loss": _num(trade.stop_loss),
-            "take_profit": _num(trade.take_profit),
-            "entry_fee": _num(getattr(trade, "entry_fee", None)),
-            "exit_fee": _num(getattr(trade, "exit_fee", None)),
-            "fees": _num(trade.fees),
-            "gross_pnl": _num(gross_val),
-            "net_pnl": _num(net_val),
-            "pnl_percent": _num(trade.pnl_percent),
-            "roe_percent": _num(getattr(trade, "roe_percent", None)),
-            "risk_reward": _num(trade.reward_risk_ratio),
-            "exit_reason": getattr(trade, "exit_reason", None),
-            "pnl_source": getattr(trade, "pnl_source", None),
-            "result": result_label,
-            "opened_at": _dt_iso(opened_dt),
-            "closed_at": _dt_iso(closed_dt),
-            "trade_duration_sec": duration_sec,
-            "exchange_order_id": getattr(trade, "exchange_order_id", None),
-            "exchange_close_order_id": getattr(trade, "exchange_close_order_id", None),
-            "exchange_position_id": getattr(trade, "exchange_position_id", None),
-            "client_trade_uid": getattr(trade, "client_trade_uid", None),
-            "synced_at": now_iso,
-            "updated_at": now_iso,
-        }
 
     async def upsert_trade_journal(
         self,
@@ -795,60 +1080,16 @@ class TradeRepository:
         _enqueue_on_failure: bool = True,
     ) -> bool:
         """
-        Centralise de manière atomique, idempotente et non bloquante un trade clôturé DEMO/LIVE
-        via la fonction RPC PostgreSQL `upsert_trade_journal_safe`.
-        Ne fait aucun fallback silencieux vers un upsert Python non atomique :
-        en cas d'erreur, l'événement est conservé dans l'Outbox pour reprise.
+        Compatibilité d'interface : en SQLite WAL local, la table `trades` conserve
+        directement l'intégralité des colonnes financières et de journalisation.
         """
         if trade.slot.trading_mode not in (TradingEnvironment.DEMO, TradingEnvironment.LIVE):
             return False
-
         if trade.id is None or not str(trade.id).strip():
-            uid = getattr(trade, "client_trade_uid", None)
-            if self._outbox is not None and uid:
-                mapped = await self._outbox.get_mapped_trade_id(uid)
-                if mapped:
-                    trade.id = mapped
-            if trade.id is None or not str(trade.id).strip():
-                if _enqueue_on_failure and self._outbox is not None and uid:
-                    j_rec = self._to_journal_record(trade) if trade.id else {}
-                    await self._outbox.enqueue_event(
-                        client_trade_uid=uid,
-                        trading_mode=trade.slot.trading_mode.value,
-                        event_type="JOURNAL_UPSERT",
-                        payload={"journal_record": j_rec, "trade_record": self._to_record(trade)},
-                    )
-                return False
-
-        payload = self._to_journal_record(trade)
-        mode_val = payload["trading_mode"]
-        source_id = payload["source_trade_id"]
-
-        try:
-            rpc_q = SUPABASE.client.rpc("upsert_trade_journal_safe", {"payload": payload})
-            await asyncio.to_thread(rpc_q.execute)
-            return True
-        except Exception as exc:
-            logger.error(
-                "[TradeRepository] Échec RPC upsert_trade_journal_safe (non bloquant) "
-                "(mode=%s, source_trade_id=%s) : %s",
-                mode_val,
-                source_id,
-                exc,
-            )
-            if _enqueue_on_failure and self._outbox is not None:
-                uid = getattr(trade, "client_trade_uid", None) or source_id
-                try:
-                    await self._outbox.enqueue_event(
-                        client_trade_uid=uid,
-                        trading_mode=mode_val,
-                        event_type="JOURNAL_UPSERT",
-                        payload={"journal_record": payload, "source_trade_id": source_id},
-                        supabase_trade_id=source_id,
-                    )
-                except Exception as ob_exc:
-                    logger.error("[TradeRepository] Échec mise en Outbox JOURNAL_UPSERT : %s", ob_exc)
             return False
+        await self._ensure_initialized()
+        async with self._db_lock:
+            return await self._run_db(self._exists_sync, str(trade.id).strip())
 
     async def get_closed_trades(
         self,
@@ -858,63 +1099,32 @@ class TradeRepository:
         offset: int = 0,
     ) -> list[Trade]:
         """
-        Retourne la liste des trades clôturés (CLOSED), optionnellement filtrés par environnement (DEMO / LIVE),
-        avec ordre déterministe (closed_at DESC, id DESC) et pagination explicite.
+        Retourne la liste des trades clôturés (CLOSED), optionnellement filtrés par
+        environnement, triés par ordre antéchronologique déterministe.
         """
+        if trading_mode == TradingEnvironment.PAPER:
+            return []
+        await self._ensure_initialized()
+        mode_val = trading_mode.value if trading_mode is not None else None
         try:
-            def _build_base():
-                q = (
-                    SUPABASE.client
-                    .table(self._table)
-                    .select("*")
-                    .eq("status", TradeStatus.CLOSED.value)
-                )
-                if trading_mode is not None:
-                    q = q.eq("trading_mode", trading_mode.value)
-                if hasattr(q, "order"):
-                    q = q.order("closed_at", desc=True).order("id", desc=True)
-                return q
-
-            if limit is not None:
-                q = _build_base()
-                if hasattr(q, "range"):
-                    q = q.range(max(0, int(offset)), max(0, int(offset)) + max(1, int(limit)) - 1)
-                result = await asyncio.to_thread(q.execute)
-                rows = (result.data or []) if result else []
-                return [self._from_record(row) for row in rows]
-
-            page_size = 1000
-            cur_offset = max(0, int(offset))
-            all_rows: list[dict[str, Any]] = []
-            while True:
-                q = _build_base()
-                has_range = hasattr(q, "range")
-                if has_range:
-                    q = q.range(cur_offset, cur_offset + page_size - 1)
-                result = await asyncio.to_thread(q.execute)
-                batch = (result.data or []) if result else []
-                all_rows.extend(batch)
-                if not has_range or len(batch) < page_size:
-                    break
-                cur_offset += page_size
-
-            return [self._from_record(row) for row in all_rows]
+            async with self._db_lock:
+                rows = await self._run_db(self._get_closed_sync, mode_val, limit, offset)
         except Exception as exc:
-            raise RuntimeError(
-                f"Impossible de récupérer les trades clôturés : {exc}"
-            ) from exc
+            raise RuntimeError(f"Impossible de récupérer les trades clôturés : {exc}") from exc
+        return [self._from_row(r) for r in rows]
 
     async def get_realized_pnl(
         self,
         *,
         trading_mode: TradingEnvironment | None = None,
     ) -> float:
-        """
-        Calcule la somme du PnL réalisé pour les trades clôturés.
-        """
-        closed = await self.get_closed_trades(trading_mode=trading_mode)
-        total_pnl = 0.0
-        for t in closed:
-            if t.pnl is not None:
-                total_pnl += float(t.pnl)
-        return total_pnl
+        """Calcule avec précision Decimal la somme du PnL réalisé pour les trades clôturés."""
+        if trading_mode == TradingEnvironment.PAPER:
+            return 0.0
+        await self._ensure_initialized()
+        mode_val = trading_mode.value if trading_mode is not None else None
+        try:
+            async with self._db_lock:
+                return await self._run_db(self._get_realized_pnl_sync, mode_val)
+        except Exception as exc:
+            raise RuntimeError(f"Impossible de calculer le PnL réalisé : {exc}") from exc

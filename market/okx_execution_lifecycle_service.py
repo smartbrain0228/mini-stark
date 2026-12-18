@@ -32,6 +32,7 @@ from market.okx_instruments import (
     OkxSwapInstrument,
 )
 from market.okx_lifecycle_repository import (
+    DEFAULT_EXCHANGE_OUTBOX_DB_PATH,
     LifecycleRecoveryReport,
     OkxLifecycleRepository,
     PersistedFillRow,
@@ -52,7 +53,6 @@ from market.okx_reconciliation import (
     ReconciliationStatus,
     normalize_okx_fill,
 )
-from storage.exchange_outbox import DEFAULT_EXCHANGE_OUTBOX_DB_PATH
 
 
 # ==============================================================================

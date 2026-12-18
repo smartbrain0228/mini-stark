@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from execution.execution_engine import ExecutionEngine
-    from storage.slot_configs import SlotConfigRepository
+    from storage.signals import SignalRepository
+    from storage.sqlite_slot_configs import SqliteSlotConfigRepository
 
 
 class SlotRuntimeState(str, Enum):
@@ -128,9 +129,10 @@ class SlotOrchestrator:
         live_gateway: Any | None = None,
         execution_engine: ExecutionEngine,
         notification_manager: Any | None = None,
-        slot_config_repository: SlotConfigRepository | None = None,
+        slot_config_repository: SqliteSlotConfigRepository | Any | None = None,
         position_manager: Any | None = None,
         trade_repository: Any | None = None,
+        signal_repository: SignalRepository | Any | None = None,
         paper_engine: Any | None = None,
         risk_manager: Any | None = None,
         price_cache: Any | None = None,
@@ -148,6 +150,7 @@ class SlotOrchestrator:
         self._slot_config_repo = slot_config_repository
         self._position_manager = position_manager or getattr(execution_engine, "_positions", None)
         self._trade_repo = trade_repository or getattr(execution_engine, "_trade_repository", None)
+        self._signal_repo = signal_repository
         self._paper_engine = paper_engine
         self._risk_manager = risk_manager or getattr(execution_engine, "_risk", None)
         self._price_cache = price_cache
@@ -489,16 +492,16 @@ class SlotOrchestrator:
 
     async def load_all_configured_slots(
         self,
-        slot_config_repository: SlotConfigRepository | None = None,
+        slot_config_repository: SqliteSlotConfigRepository | Any | None = None,
     ) -> dict[str, SlotRuntimeState]:
         """
         Parcourt les 15 slots du SlotRegistry et charge tous les slots
-        possédant une configuration persistée dans Supabase.
+        possédant une configuration persistée dans SQLite.
         """
         repo = slot_config_repository or self._slot_config_repo
         if repo is None:
             raise RuntimeError(
-                "SlotConfigRepository requis pour charger les slots configurés."
+                "SqliteSlotConfigRepository requis pour charger les slots configurés."
             )
 
         results: dict[str, SlotRuntimeState] = {}
@@ -875,9 +878,6 @@ class SlotOrchestrator:
             self.purge_pending_signals(slot_id)
             return
 
-        if self._notifications is None:
-            return
-
         mode_val = (
             slot.trading_mode.name
             if hasattr(slot.trading_mode, "name")
@@ -892,7 +892,7 @@ class SlotOrchestrator:
             futures_bias=signal.futures_bias,
             candle_time=htf_candle_time,
         )
-        if is_new_bias and bias:
+        if is_new_bias and bias and self._notifications is not None:
             try:
                 tf = slot_config.strategy_timeframe_profile.htf if slot_config.strategy_timeframe_profile else "HTF"
                 await self._notifications.notify_htf_bias(
@@ -910,7 +910,7 @@ class SlotOrchestrator:
             slot_id=slot_id,
             sweep=signal.sweep,
         )
-        if is_new_sweep and sweep:
+        if is_new_sweep and sweep and self._notifications is not None:
             try:
                 direction_val = sweep.direction.value if hasattr(sweep.direction, "value") else str(sweep.direction)
                 await self._notifications.notify_liquidity_sweep(
@@ -928,7 +928,7 @@ class SlotOrchestrator:
             slot_id=slot_id,
             mss=signal.mss,
         )
-        if is_new_mss and mss:
+        if is_new_mss and mss and self._notifications is not None:
             try:
                 direction_val = mss.direction.value if hasattr(mss.direction, "value") else str(mss.direction)
                 await self._notifications.notify_mss(
@@ -946,7 +946,7 @@ class SlotOrchestrator:
             slot_id=slot_id,
             fvg=signal.fvg,
         )
-        if is_new_fvg and fvg:
+        if is_new_fvg and fvg and self._notifications is not None:
             try:
                 direction_val = fvg.direction.value if hasattr(fvg.direction, "value") else str(fvg.direction)
                 await self._notifications.notify_fvg(
@@ -960,26 +960,37 @@ class SlotOrchestrator:
             except Exception as exc:
                 logger.error(f"[{slot_id}] Erreur notification FVG : {exc}")
 
-        # 5. SIGNAL READY
+        # 5. SIGNAL READY (Persistance SQLite WAL non bloquante + notification Telegram éventuelle)
         is_new_ready, trade_plan = self._progression_tracker.check_ready(
             slot_id=slot_id,
             status=signal.status,
             trade_plan=signal.trade_plan,
         )
         if is_new_ready and trade_plan:
-            try:
-                strat_name = slot_config.strategy.name if hasattr(slot_config.strategy, "name") else str(slot_config.strategy)
-                tf_name = slot_config.strategy_timeframe_profile.name if slot_config.strategy_timeframe_profile else ""
-                await self._notifications.notify_signal_ready(
-                    slot_id=slot_id,
-                    mode=mode_val,
-                    symbol=slot_config.asset_symbol,
-                    strategy=strat_name,
-                    timeframe=tf_name,
-                    trade_plan=trade_plan,
-                )
-            except Exception as exc:
-                logger.error(f"[{slot_id}] Erreur notification Signal READY : {exc}")
+            if self._signal_repo is not None:
+                try:
+                    await self._signal_repo.create(
+                        signal=signal,
+                        slot_id=slot_id,
+                        symbol=slot_config.asset_symbol,
+                    )
+                except Exception as exc:
+                    logger.error(f"[{slot_id}] Erreur persistance SQLite Signal READY : {exc}")
+
+            if self._notifications is not None:
+                try:
+                    strat_name = slot_config.strategy.name if hasattr(slot_config.strategy, "name") else str(slot_config.strategy)
+                    tf_name = slot_config.strategy_timeframe_profile.name if slot_config.strategy_timeframe_profile else ""
+                    await self._notifications.notify_signal_ready(
+                        slot_id=slot_id,
+                        mode=mode_val,
+                        symbol=slot_config.asset_symbol,
+                        strategy=strat_name,
+                        timeframe=tf_name,
+                        trade_plan=trade_plan,
+                    )
+                except Exception as exc:
+                    logger.error(f"[{slot_id}] Erreur notification Signal READY : {exc}")
 
     async def on_trade_opened(self, trade: Any) -> None:
         """

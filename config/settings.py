@@ -177,6 +177,11 @@ SLOT_CONFIG_SQLITE_PATH: str = (
 )
 SLOT_CONFIG_SQLITE_BUSY_TIMEOUT_MS: int = int(os.environ.get("SLOT_CONFIG_SQLITE_BUSY_TIMEOUT_MS", "5000"))
 
+TRADING_STATE_SQLITE_PATH: str = (
+    os.environ.get("TRADING_STATE_SQLITE_PATH", "data/trading_state.db").strip() or "data/trading_state.db"
+)
+TRADING_STATE_SQLITE_BUSY_TIMEOUT_MS: int = int(os.environ.get("TRADING_STATE_SQLITE_BUSY_TIMEOUT_MS", "5000"))
+
 
 # ==========================================================
 # SUPABASE

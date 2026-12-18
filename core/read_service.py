@@ -629,7 +629,7 @@ class _ExchangeReadAdapter:
                 raw_rpnl = await self._trades_repo.get_realized_pnl(trading_mode=self._env)
                 realized_pnl = _to_decimal(raw_rpnl)
             except Exception as exc:
-                errors.append(f"Supabase indisponible ({exc.__class__.__name__})")
+                errors.append(f"TradeRepository SQLite indisponible ({exc.__class__.__name__})")
                 incomplete.append("realized_pnl")
         else:
             incomplete.append("realized_pnl")

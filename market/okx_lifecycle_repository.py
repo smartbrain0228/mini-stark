@@ -59,10 +59,134 @@ from market.okx_reconciliation import (
     ReconciliationStatus,
     build_fill_uid,
 )
-from storage.exchange_outbox import (
-    DEFAULT_EXCHANGE_OUTBOX_DB_PATH,
-    ensure_exchange_lifecycle_schema,
-)
+DEFAULT_EXCHANGE_OUTBOX_DB_PATH = "data/exchange_journal_outbox.db"
+
+
+def ensure_exchange_lifecycle_schema(conn: sqlite3.Connection) -> None:
+    """
+    Crée de façon idempotente et non destructive les tables de persistance durable
+    du cycle de vie des ordres et fills d'exchange (Lots OKX B2.2.4 & B2.4.3) dans
+    `data/exchange_journal_outbox.db`, sans jamais altérer ni supprimer les données
+    existantes de `exchange_sync_outbox`, `exchange_trade_id_map` ou des tables OKX.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS exchange_orders_lifecycle (
+            internal_uid TEXT PRIMARY KEY,
+            exchange TEXT NOT NULL CHECK (length(trim(exchange)) > 0),
+            trading_mode TEXT NOT NULL CHECK (trading_mode IN ('demo', 'live')),
+            inst_id TEXT NOT NULL CHECK (length(trim(inst_id)) > 0),
+            ord_id TEXT NOT NULL DEFAULT '',
+            cl_ord_id TEXT NOT NULL DEFAULT '',
+            slot_id TEXT NOT NULL DEFAULT '',
+            client_trade_uid TEXT NOT NULL DEFAULT '',
+            algo_id TEXT NOT NULL DEFAULT '',
+            attach_algo_cl_ord_id TEXT NOT NULL DEFAULT '',
+            order_role TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL CHECK (length(trim(state)) > 0),
+            reconciliation_version INTEGER NOT NULL CHECK (reconciliation_version >= 1),
+            needs_reconciliation INTEGER NOT NULL DEFAULT 0 CHECK (needs_reconciliation IN (0, 1)),
+            checkpoint_json TEXT NOT NULL,
+            inconsistency_reasons_json TEXT NOT NULL DEFAULT '[]',
+            created_at_ms INTEGER NULL,
+            updated_at_ms INTEGER NULL,
+            terminal_at_ms INTEGER NULL,
+            CHECK (length(trim(ord_id)) > 0 OR length(trim(cl_ord_id)) > 0)
+        );
+        """
+    )
+
+    # Migration idempotente non destructive pour les bases créées avant B2.4.3
+    existing_cols = {
+        str(row[1]).strip().lower()
+        for row in conn.execute("PRAGMA table_info(exchange_orders_lifecycle);").fetchall()
+    }
+    for col_name in (
+        "slot_id",
+        "client_trade_uid",
+        "algo_id",
+        "attach_algo_cl_ord_id",
+        "order_role",
+    ):
+        if col_name not in existing_cols:
+            conn.execute(
+                f"ALTER TABLE exchange_orders_lifecycle ADD COLUMN {col_name} TEXT NOT NULL DEFAULT '';"
+            )
+
+    conn.executescript(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_eol_unique_ord_id
+            ON exchange_orders_lifecycle (exchange, trading_mode, inst_id, ord_id)
+            WHERE ord_id <> '';
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_eol_unique_cl_ord_id
+            ON exchange_orders_lifecycle (exchange, trading_mode, inst_id, cl_ord_id)
+            WHERE cl_ord_id <> '';
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_eol_unique_algo_id
+            ON exchange_orders_lifecycle (exchange, trading_mode, inst_id, algo_id)
+            WHERE algo_id <> '';
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_eol_unique_attach_algo_cl_ord_id
+            ON exchange_orders_lifecycle (exchange, trading_mode, inst_id, attach_algo_cl_ord_id)
+            WHERE attach_algo_cl_ord_id <> '';
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_eol_unique_entry_per_trade
+            ON exchange_orders_lifecycle (exchange, trading_mode, client_trade_uid)
+            WHERE client_trade_uid <> '' AND order_role = 'entry';
+
+        CREATE INDEX IF NOT EXISTS idx_eol_mode_state
+            ON exchange_orders_lifecycle (exchange, trading_mode, state, updated_at_ms);
+
+        CREATE INDEX IF NOT EXISTS idx_eol_slot_state
+            ON exchange_orders_lifecycle (exchange, trading_mode, slot_id, state);
+
+        CREATE INDEX IF NOT EXISTS idx_eol_client_trade_uid
+            ON exchange_orders_lifecycle (exchange, trading_mode, client_trade_uid);
+
+        CREATE TABLE IF NOT EXISTS exchange_order_transitions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            internal_uid TEXT NOT NULL CHECK (length(trim(internal_uid)) > 0),
+            seq INTEGER NOT NULL CHECK (seq >= 1),
+            from_state TEXT NULL,
+            to_state TEXT NOT NULL CHECK (length(trim(to_state)) > 0),
+            trigger TEXT NOT NULL CHECK (length(trim(trigger)) > 0),
+            reason TEXT NOT NULL DEFAULT '',
+            executed_contracts TEXT NOT NULL,
+            reconciliation_version INTEGER NOT NULL CHECK (reconciliation_version >= 1),
+            event_ts_ms INTEGER NULL,
+            UNIQUE (internal_uid, seq)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_eot_uid_seq
+            ON exchange_order_transitions (internal_uid, seq ASC);
+
+        CREATE TABLE IF NOT EXISTS exchange_processed_fills (
+            exchange TEXT NOT NULL CHECK (length(trim(exchange)) > 0),
+            trading_mode TEXT NOT NULL CHECK (trading_mode IN ('demo', 'live')),
+            fill_uid TEXT NOT NULL CHECK (length(trim(fill_uid)) > 0),
+            internal_uid TEXT NOT NULL CHECK (length(trim(internal_uid)) > 0),
+            inst_id TEXT NOT NULL CHECK (length(trim(inst_id)) > 0),
+            ord_id TEXT NOT NULL CHECK (length(trim(ord_id)) > 0),
+            bill_id TEXT NOT NULL DEFAULT '',
+            trade_id TEXT NOT NULL DEFAULT '',
+            fill_json TEXT NOT NULL,
+            processed_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (exchange, trading_mode, fill_uid)
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_epf_unique_bill_id
+            ON exchange_processed_fills (exchange, trading_mode, inst_id, bill_id)
+            WHERE bill_id <> '';
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_epf_unique_ord_trade_id
+            ON exchange_processed_fills (exchange, trading_mode, inst_id, ord_id, trade_id)
+            WHERE trade_id <> '';
+
+        CREATE INDEX IF NOT EXISTS idx_epf_internal_uid
+            ON exchange_processed_fills (internal_uid, processed_at_ms ASC);
+        """
+    )
 
 _T = TypeVar("_T")
 

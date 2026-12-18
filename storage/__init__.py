@@ -1,11 +1,11 @@
 from .logs import LogManager
 from .signals import SignalRepository
-from .supabase import SupabaseManager
+from .sqlite_slot_configs import SqliteSlotConfigRepository
 from .trades import TradeRepository
 
 __all__ = [
     "LogManager",
     "SignalRepository",
-    "SupabaseManager",
+    "SqliteSlotConfigRepository",
     "TradeRepository",
 ]

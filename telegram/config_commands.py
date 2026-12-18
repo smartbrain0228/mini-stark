@@ -14,13 +14,17 @@ from telegram.ext import ContextTypes
 from config.assets import get_asset
 from config.mode import TradingMode
 from config.risk_profiles import RiskType
+from config.settings import (
+    SLOT_CONFIG_SQLITE_BUSY_TIMEOUT_MS,
+    SLOT_CONFIG_SQLITE_PATH,
+)
 from config.strategies import get_strategy
 from config.timeframe_profiles import get_profile
 from config.trading_mode import TradingEnvironment
 from core.models.slot import Slot
 from core.models.slot_config import SlotConfig
 from core.slot_registry import ALL_SLOTS, get_slot
-from storage.slot_configs import SlotConfigRepository
+from storage.sqlite_slot_configs import SqliteSlotConfigRepository
 from telegram.auth import is_authorized
 from telegram.menus import TelegramMenus
 
@@ -41,7 +45,14 @@ class ConfigCommands:
         futures_ws: Any | None = None,
         repository: Any | None = None,
     ) -> None:
-        self._repository = repository if repository is not None else SlotConfigRepository()
+        self._repository = (
+            repository
+            if repository is not None
+            else SqliteSlotConfigRepository(
+                sqlite_path=SLOT_CONFIG_SQLITE_PATH,
+                busy_timeout_ms=SLOT_CONFIG_SQLITE_BUSY_TIMEOUT_MS,
+            )
+        )
         try:
             from storage.trades import TradeRepository
             self._trade_repository = TradeRepository()
@@ -58,7 +69,7 @@ class ConfigCommands:
         self._pending_input: dict[str, dict[str, str]] = {}
 
     def set_repository(self, repository: Any) -> None:
-        """Associe le repository de configuration des slots (Supabase ou SQLite local)."""
+        """Associe le repository SQLite local de configuration des slots."""
         if repository is not None:
             self._repository = repository
 
@@ -68,6 +79,9 @@ class ConfigCommands:
         repo = getattr(orchestrator, "_slot_config_repo", None) if orchestrator is not None else None
         if repo is not None:
             self._repository = repo
+        trade_repo = getattr(orchestrator, "_trade_repo", None) if orchestrator is not None else None
+        if trade_repo is not None:
+            self._trade_repository = trade_repo
 
     async def _count_executed_trades_for_slot(self, slot: Slot) -> int:
         if slot.trading_mode == TradingEnvironment.PAPER:

@@ -13,10 +13,7 @@ from config.settings import (
     ADVANCED_SQLITE_PATH,
     ENABLE_ADVANCED_MARKET_DATA,
     ENABLE_ADVANCED_PERSISTENCE,
-    ENABLE_ADVANCED_SUPABASE_SYNC,
     ENABLE_LIVE_TRADING,
-    ENABLE_LOCAL_SLOT_CONFIGS,
-    ENABLE_PAPER_JOURNAL_SYNC,
     ENABLE_PAPER_PERSISTENCE,
     MARKET_DATA_PROVIDER,
     EXECUTION_EXCHANGE,
@@ -30,13 +27,13 @@ from config.settings import (
     OKX_REST_URL,
     OKX_TD_MODE,
     PAPER_INITIAL_BALANCE,
-    PAPER_JOURNAL_SYNC_BATCH_SIZE,
-    PAPER_JOURNAL_SYNC_INTERVAL_SEC,
     PAPER_SQLITE_BUSY_TIMEOUT_MS,
     PAPER_SQLITE_PATH,
     SLOT_CONFIG_SQLITE_BUSY_TIMEOUT_MS,
     SLOT_CONFIG_SQLITE_PATH,
     TRADING_ENVIRONMENT,
+    TRADING_STATE_SQLITE_BUSY_TIMEOUT_MS,
+    TRADING_STATE_SQLITE_PATH,
 )
 from config.trading_mode import TradingEnvironment
 from market.advanced_persistence import AdvancedPersistenceWorker
@@ -44,7 +41,6 @@ from storage.advanced_market import AdvancedMarketRepository
 from paper import (
     InMemoryPaperRepository,
     PaperExecutionEngine,
-    PaperJournalSyncWorker,
     SqlitePaperRepository,
     VirtualBalance,
 )
@@ -83,10 +79,9 @@ from strategy.strategy_engine import StrategyEngine
 from storage import (
     LogManager,
     SignalRepository,
+    SqliteSlotConfigRepository,
     TradeRepository,
 )
-from storage.slot_configs import SlotConfigRepository
-from storage.supabase import SUPABASE
 from telegram import (
     CommandManager,
     NotificationManager,
@@ -112,58 +107,28 @@ async def main() -> None:
     )
 
     # ==========================================================
-    # 1. STORAGE
+    # 1. STORAGE (100% SQLite WAL Local)
     # ==========================================================
-    logger.info("Initialisation du stockage...")
+    logger.info("Initialisation du stockage SQLite WAL local...")
 
-    supabase_available = False
-    try:
-        await SUPABASE.connect()
-        supabase_available = await SUPABASE.health_check()
-    except Exception as exc:
-        logger.warning(f"Connexion à Supabase impossible : {exc}")
-        supabase_available = False
-
-    if not supabase_available:
-        if ENABLE_PAPER_PERSISTENCE or TRADING_ENVIRONMENT == TradingEnvironment.PAPER:
-            logger.warning(
-                "Supabase indisponible — poursuite du démarrage en mode Paper Trading local sans Supabase."
-            )
-        else:
-            raise RuntimeError("Connexion à Supabase impossible.")
-    else:
-        logger.info("Connexion à Supabase établie.")
-
-    trade_repository = TradeRepository()
-    signal_repository = SignalRepository()
-
-    from storage.exchange_outbox import ExchangeOutboxRepository, ExchangeSyncWorker
-
-    exchange_outbox = ExchangeOutboxRepository(sqlite_path="data/exchange_journal_outbox.db")
-    await exchange_outbox.initialize()
-    trade_repository.set_outbox(exchange_outbox)
-    exchange_sync_worker: ExchangeSyncWorker | None = None
-    if supabase_available:
-        exchange_sync_worker = ExchangeSyncWorker(
-            outbox=exchange_outbox,
-            trade_repository=trade_repository,
-        )
-        await exchange_sync_worker.start()
-    use_local_slot_configs = ENABLE_LOCAL_SLOT_CONFIGS or (
-        not supabase_available and (ENABLE_PAPER_PERSISTENCE or TRADING_ENVIRONMENT == TradingEnvironment.PAPER)
+    trade_repository = TradeRepository(
+        sqlite_path=TRADING_STATE_SQLITE_PATH,
+        busy_timeout_ms=TRADING_STATE_SQLITE_BUSY_TIMEOUT_MS,
     )
-    slot_config_repository: SlotConfigRepository | SqliteSlotConfigRepository
-    if use_local_slot_configs:
-        from storage.sqlite_slot_configs import SqliteSlotConfigRepository
+    await trade_repository.initialize()
 
-        logger.info(f"Initialisation du SqliteSlotConfigRepository ({SLOT_CONFIG_SQLITE_PATH})...")
-        slot_config_repository = SqliteSlotConfigRepository(
-            sqlite_path=SLOT_CONFIG_SQLITE_PATH,
-            busy_timeout_ms=SLOT_CONFIG_SQLITE_BUSY_TIMEOUT_MS,
-        )
-        await slot_config_repository.initialize()
-    else:
-        slot_config_repository = SlotConfigRepository()
+    signal_repository = SignalRepository(
+        sqlite_path=TRADING_STATE_SQLITE_PATH,
+        busy_timeout_ms=TRADING_STATE_SQLITE_BUSY_TIMEOUT_MS,
+    )
+    await signal_repository.initialize()
+
+    logger.info(f"Initialisation du SqliteSlotConfigRepository ({SLOT_CONFIG_SQLITE_PATH})...")
+    slot_config_repository = SqliteSlotConfigRepository(
+        sqlite_path=SLOT_CONFIG_SQLITE_PATH,
+        busy_timeout_ms=SLOT_CONFIG_SQLITE_BUSY_TIMEOUT_MS,
+    )
+    await slot_config_repository.initialize()
 
     # ==========================================================
     # 2. MARKET & GATEWAYS
@@ -314,20 +279,6 @@ async def main() -> None:
     paper_execution_engine = PaperExecutionEngine(
         repository=paper_repository,
     )
-    paper_journal_sync_worker: PaperJournalSyncWorker | None = None
-    if (
-        ENABLE_PAPER_PERSISTENCE
-        and ENABLE_PAPER_JOURNAL_SYNC
-        and supabase_available
-        and isinstance(paper_repository, SqlitePaperRepository)
-    ):
-        logger.info("Démarrage du PaperJournalSyncWorker...")
-        paper_journal_sync_worker = PaperJournalSyncWorker(
-            repository=paper_repository,
-            interval_sec=PAPER_JOURNAL_SYNC_INTERVAL_SEC,
-            batch_size=PAPER_JOURNAL_SYNC_BATCH_SIZE,
-        )
-        await paper_journal_sync_worker.start()
 
     # ==========================================================
     # 5. CORE / SLOT ORCHESTRATOR & CHARGEMENT DES SLOTS
@@ -342,6 +293,7 @@ async def main() -> None:
         slot_config_repository=slot_config_repository,
         position_manager=position_manager,
         trade_repository=trade_repository,
+        signal_repository=signal_repository,
         paper_engine=paper_execution_engine,
         risk_manager=risk_manager,
         price_cache=price_cache,
@@ -353,19 +305,16 @@ async def main() -> None:
     )
     execution_engine.set_orchestrator(slot_orchestrator)
 
-    if slot_config_repository is not None:
-        logger.info("Chargement des configurations de slots persistées...")
-        loaded_states = await slot_orchestrator.load_all_configured_slots(
-            slot_config_repository=slot_config_repository
-        )
-        configured_count = sum(
-            1 for st in loaded_states.values() if st == SlotRuntimeState.WAITING_DATA
-        )
-        logger.info(
-            f"Slots configurés chargés en mémoire : {configured_count} / {len(loaded_states)}"
-        )
-    else:
-        logger.info("Chargement des slots Supabase ignoré (Supabase non connecté en mode Paper local).")
+    logger.info("Chargement des configurations de slots persistées...")
+    loaded_states = await slot_orchestrator.load_all_configured_slots(
+        slot_config_repository=slot_config_repository
+    )
+    configured_count = sum(
+        1 for st in loaded_states.values() if st == SlotRuntimeState.WAITING_DATA
+    )
+    logger.info(
+        f"Slots configurés chargés en mémoire : {configured_count} / {len(loaded_states)}"
+    )
 
     command_manager.set_orchestrator(slot_orchestrator)
     telegram_bot.register_orchestrator(slot_orchestrator)
@@ -464,7 +413,7 @@ async def main() -> None:
         if ENABLE_ADVANCED_PERSISTENCE:
             adv_repo = AdvancedMarketRepository(
                 sqlite_path=ADVANCED_SQLITE_PATH,
-                supabase_client=(SUPABASE.client if ENABLE_ADVANCED_SUPABASE_SYNC else None),
+                supabase_client=None,
             )
             advanced_persistence_worker = AdvancedPersistenceWorker(
                 repository=adv_repo,
@@ -575,20 +524,15 @@ async def main() -> None:
             await market_data_client.stop()
         logger.info("Arrêt de MarketStrategyWorker...")
         await market_strategy_worker.stop()
-        if exchange_sync_worker is not None:
-            logger.info("Arrêt de ExchangeSyncWorker...")
-            await exchange_sync_worker.stop()
-        elif exchange_outbox.is_open:
-            await exchange_outbox.close()
-        if paper_journal_sync_worker is not None:
-            logger.info("Arrêt du PaperJournalSyncWorker...")
-            await paper_journal_sync_worker.stop()
         if isinstance(paper_repository, SqlitePaperRepository):
             logger.info("Fermeture du SqlitePaperRepository...")
             await paper_repository.close()
-        if hasattr(slot_config_repository, "close"):
-            logger.info("Fermeture du SqliteSlotConfigRepository...")
-            await slot_config_repository.close()
+        logger.info("Fermeture du SqliteSlotConfigRepository...")
+        await slot_config_repository.close()
+        logger.info("Fermeture du SignalRepository SQLite...")
+        await signal_repository.close()
+        logger.info("Fermeture du TradeRepository SQLite...")
+        await trade_repository.close()
         if okx_adapter is not None:
             logger.info("Fermeture de l'adaptateur OKX Demo et du WebSocket privé...")
             await okx_adapter.close()
