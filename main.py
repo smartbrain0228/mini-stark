@@ -14,13 +14,10 @@ from config.settings import (
     ENABLE_ADVANCED_MARKET_DATA,
     ENABLE_ADVANCED_PERSISTENCE,
     ENABLE_ADVANCED_SUPABASE_SYNC,
-    ENABLE_FASTAPI_SERVER,
     ENABLE_LIVE_TRADING,
     ENABLE_LOCAL_SLOT_CONFIGS,
     ENABLE_PAPER_JOURNAL_SYNC,
     ENABLE_PAPER_PERSISTENCE,
-    FASTAPI_HOST,
-    FASTAPI_PORT,
     MARKET_DATA_PROVIDER,
     EXECUTION_EXCHANGE,
     OKX_BUSINESS_WS_URL,
@@ -557,37 +554,6 @@ async def main() -> None:
     logger.info("Démarrage de Telegram...")
     await telegram_bot.start()
 
-    api_container = None
-    fastapi_server = None
-    if ENABLE_FASTAPI_SERVER:
-        from api.container import ApiRuntimeContainer
-        from api.server import FastApiServerRunner
-
-        logger.info(
-            f"Démarrage du serveur FastAPI Read-Only sur http://{FASTAPI_HOST}:{FASTAPI_PORT}..."
-        )
-        api_container = ApiRuntimeContainer.build(
-            trading_read_service=trading_read_service,
-            supabase_manager=SUPABASE,
-            paper_sqlite_repo=(
-                paper_repository if isinstance(paper_repository, SqlitePaperRepository) else None
-            ),
-            paper_sync_worker=paper_journal_sync_worker,
-            exchange_outbox_repo=exchange_outbox,
-            exchange_sync_worker=exchange_sync_worker,
-            market_data_client=market_data_client,
-            spot_ws=spot_ws,
-            futures_ws=futures_ws,
-            active_environment=TRADING_ENVIRONMENT,
-            market_data_provider=MARKET_DATA_PROVIDER,
-        )
-        fastapi_server = FastApiServerRunner(
-            container=api_container,
-            host=FASTAPI_HOST,
-            port=FASTAPI_PORT,
-        )
-        await fastapi_server.start()
-
     logger.info(
         "===== Trading Bot MVP opérationnel et en écoute ====="
     )
@@ -600,11 +566,6 @@ async def main() -> None:
         logger.info("Signal d'arrêt reçu.")
     finally:
         logger.info("Arrêt des services...")
-        if fastapi_server is not None:
-            logger.info("Arrêt du serveur FastAPI Read-Only...")
-            await fastapi_server.stop()
-        elif api_container is not None:
-            await api_container.aclose()
         await telegram_bot.stop()
         if advanced_persistence_worker is not None:
             logger.info("Arrêt du AdvancedPersistenceWorker...")
