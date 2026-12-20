@@ -1,12 +1,13 @@
 """
 market/advanced_persistence.py
 
-File d'attente bornée et worker asynchrone (Lot D1.5) pour la persistance des données avancées :
+File d'attente bornée et worker asynchrone (Lot D1.5 / Étape 5) pour la persistance locale
+des données avancées :
 - `put_nowait()` strict : ne bloque jamais le flux temps réel `OkxPythonMarketDataClient`.
 - Priorité stricte des Liquidations > Funding Rate > Open Interest.
 - Échantillonnage configurable Open Interest (`oi_persist_interval_sec=30s` par défaut).
 - Déduplication mémoire des Funding Rates inchangés.
-- Écriture SQLite WAL atomique par batch, puis synchronisation asynchrone Supabase avec backoff exponentiel.
+- Écriture SQLite WAL atomique par batch et rétention locale périodique (aucune synchro Supabase).
 """
 
 from __future__ import annotations
@@ -25,8 +26,8 @@ logger = logging.getLogger(__name__)
 
 class AdvancedPersistenceWorker:
     """
-    Orchestre la mise en file bornée, le throttling OI, l'écriture SQLite WAL
-    et la synchronisation asynchrone par batch vers Supabase.
+    Orchestre la mise en file bornée, le throttling OI, l'écriture SQLite WAL locale
+    et la rétention périodique locale des données avancées.
     """
 
     def __init__(
@@ -38,9 +39,6 @@ class AdvancedPersistenceWorker:
         retention_days: int = 7,
         batch_size: int = 100,
         flush_interval_sec: float = 0.25,
-        sync_interval_sec: float = 5.0,
-        sync_initial_backoff_sec: float = 2.0,
-        sync_max_backoff_sec: float = 60.0,
         sqlite_retry_initial_backoff_sec: float = 0.25,
         sqlite_retry_max_backoff_sec: float = 10.0,
         local_purge_interval_sec: float = 3600.0,
@@ -61,9 +59,6 @@ class AdvancedPersistenceWorker:
         self._retention_days = max(1, int(retention_days))
         self._batch_size = max(1, int(batch_size))
         self._flush_interval_sec = float(flush_interval_sec)
-        self._sync_interval_sec = float(sync_interval_sec)
-        self._sync_initial_backoff_sec = float(sync_initial_backoff_sec)
-        self._sync_max_backoff_sec = float(sync_max_backoff_sec)
         self._sqlite_retry_initial_backoff_sec = max(0.01, float(sqlite_retry_initial_backoff_sec))
         self._sqlite_retry_max_backoff_sec = max(self._sqlite_retry_initial_backoff_sec, float(sqlite_retry_max_backoff_sec))
         self._local_purge_interval_sec = max(0.05, float(local_purge_interval_sec))
@@ -86,12 +81,9 @@ class AdvancedPersistenceWorker:
         self.sqlite_retry_count: int = 0
         self.sqlite_consecutive_errors: int = 0
         self.sqlite_corrupted_rows_dropped: int = 0
-        self.supabase_sync_errors: int = 0
-        self.consecutive_sync_failures: int = 0
 
         self._running = False
         self._worker_task: asyncio.Task[None] | None = None
-        self._sync_task: asyncio.Task[None] | None = None
         self._local_purge_task: asyncio.Task[None] | None = None
         self._wake_event = asyncio.Event()
 
@@ -108,18 +100,10 @@ class AdvancedPersistenceWorker:
             self._sqlite_writer_loop(),
             name="AdvancedPersistenceWorker-SQLite",
         )
-        if self._repo.has_supabase_client:
-            self._sync_task = asyncio.create_task(
-                self._supabase_sync_loop(),
-                name="AdvancedPersistenceWorker-Supabase",
-            )
-            self._local_purge_task = None
-        else:
-            self._sync_task = None
-            self._local_purge_task = asyncio.create_task(
-                self._local_retention_loop(),
-                name="AdvancedPersistenceWorker-LocalRetention",
-            )
+        self._local_purge_task = asyncio.create_task(
+            self._local_retention_loop(),
+            name="AdvancedPersistenceWorker-LocalRetention",
+        )
         logger.info("AdvancedPersistenceWorker démarré.")
 
     async def stop(self, *, drain_timeout_sec: float = 3.0) -> None:
@@ -145,15 +129,13 @@ class AdvancedPersistenceWorker:
         except Exception as exc:
             logger.warning("Vidage final SQLite incomplet lors de l'arrêt : %s", exc)
 
-        for bg_task in (self._sync_task, self._local_purge_task):
-            if bg_task is not None:
-                bg_task.cancel()
-                try:
-                    await bg_task
-                except asyncio.CancelledError:
-                    pass
-        self._sync_task = None
-        self._local_purge_task = None
+        if self._local_purge_task is not None:
+            self._local_purge_task.cancel()
+            try:
+                await self._local_purge_task
+            except asyncio.CancelledError:
+                pass
+            self._local_purge_task = None
 
         await self._repo.close()
         logger.info("AdvancedPersistenceWorker arrêté proprement.")
@@ -269,7 +251,7 @@ class AdvancedPersistenceWorker:
             return False
 
     # ==========================================================
-    # Boucles SQLite & Synchronisation Supabase
+    # Boucle d'écriture SQLite & rétention locale
     # ==========================================================
 
     async def _sqlite_writer_loop(self) -> None:
@@ -385,7 +367,7 @@ class AdvancedPersistenceWorker:
         return total_written
 
     async def _local_retention_loop(self) -> None:
-        """Purge périodique locale lorsque Supabase est désactivé."""
+        """Purge périodique locale selon `ADVANCED_RETENTION_DAYS`."""
         while self._running:
             try:
                 await asyncio.sleep(self._local_purge_interval_sec)
@@ -396,31 +378,3 @@ class AdvancedPersistenceWorker:
                 break
             except Exception as exc:
                 logger.warning("Erreur purge rétention locale D1.6 : %s", exc)
-
-    async def _supabase_sync_loop(self) -> None:
-        backoff = self._sync_initial_backoff_sec
-        while self._running:
-            try:
-                await asyncio.sleep(self._sync_interval_sec)
-                if not self._running:
-                    break
-                await self._repo.sync_pending_to_supabase(batch_size=self._batch_size)
-                await self._repo.purge_synced_older_than(retention_days=self._retention_days)
-                self.consecutive_sync_failures = 0
-                backoff = self._sync_initial_backoff_sec
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                self.supabase_sync_errors += 1
-                self.consecutive_sync_failures += 1
-                logger.warning(
-                    "Échec synchronisation Supabase D1.5 (tentative=%s, backoff=%.1fs) : %s",
-                    self.consecutive_sync_failures,
-                    backoff,
-                    exc,
-                )
-                try:
-                    await asyncio.sleep(backoff)
-                except asyncio.CancelledError:
-                    break
-                backoff = min(self._sync_max_backoff_sec, backoff * 2.0)

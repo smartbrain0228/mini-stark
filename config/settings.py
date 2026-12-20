@@ -229,9 +229,6 @@ ENABLE_ADVANCED_MARKET_DATA: bool = (
 ENABLE_ADVANCED_PERSISTENCE: bool = (
     os.environ.get("ENABLE_ADVANCED_PERSISTENCE", "False").strip().lower() in ("1", "true", "yes")
 )
-ENABLE_ADVANCED_SUPABASE_SYNC: bool = (
-    os.environ.get("ENABLE_ADVANCED_SUPABASE_SYNC", "False").strip().lower() in ("1", "true", "yes")
-)
 ADVANCED_SQLITE_PATH: str = (
     os.environ.get("ADVANCED_SQLITE_PATH", "data/advanced_market.db").strip() or "data/advanced_market.db"
 )

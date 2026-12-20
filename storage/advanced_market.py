@@ -1,10 +1,11 @@
 """
 storage/advanced_market.py
 
-Repository hybride (Lot D1.5) pour la persistance des données avancées OKX :
+Repository SQLite WAL local (Lot D1.5 / Étape 5) pour la persistance des données avancées OKX :
 - Stockage local SQLite en mode WAL (écrivain unique asynchrone, transactions atomiques).
-- Synchronisation asynchrone par batch vers Supabase (upsert idempotent).
-- Rétention locale (ne supprime JAMAIS les événements non synchronisés `synced = 0`).
+- Destination unique : `data/advanced_market.db` (aucune synchronisation Supabase).
+- Schéma non destructif conservant les colonnes historiques `synced` et `synced_at_ms`.
+- Rétention locale configurable via `ADVANCED_RETENTION_DAYS`.
 """
 
 from __future__ import annotations
@@ -56,20 +57,16 @@ def build_liquidation_fingerprint(
 
 class AdvancedMarketRepository:
     """
-    Gère la persistance SQLite WAL locale et la synchronisation par batch vers Supabase
-    pour `advanced_open_interest`, `advanced_funding_rates` et `advanced_liquidations`.
+    Gère la persistance SQLite WAL purement locale pour
+    `advanced_open_interest`, `advanced_funding_rates` et `advanced_liquidations`.
     """
 
     def __init__(
         self,
         *,
         sqlite_path: str = "data/advanced_market.db",
-        supabase_client: Any | None = None,
-        supabase_timeout_sec: float = 10.0,
     ) -> None:
         self._sqlite_path = sqlite_path
-        self._supabase_client = supabase_client
-        self._supabase_timeout_sec = float(supabase_timeout_sec)
         self._conn: sqlite3.Connection | None = None
         self._db_lock = asyncio.Lock()
         self._executor: ThreadPoolExecutor | None = None
@@ -77,13 +74,6 @@ class AdvancedMarketRepository:
     @property
     def is_open(self) -> bool:
         return self._conn is not None
-
-    @property
-    def has_supabase_client(self) -> bool:
-        return self._supabase_client is not None
-
-    def set_supabase_client(self, client: Any | None) -> None:
-        self._supabase_client = client
 
     async def _run_db(self, fn: Callable[..., _T], *args: Any) -> _T:
         """Exécute une fonction SQLite synchrone sur le thread dédié hors boucle asyncio."""
@@ -353,128 +343,8 @@ class AdvancedMarketRepository:
             return await self._run_db(self._insert_batch_sync, oi_list, fr_list, liq_list)
 
     # ==========================================================
-    # Synchronisation SQLite -> Supabase (idempotente)
+    # Rétention locale & observabilité SQLite
     # ==========================================================
-
-    def _read_pending_sync(self, table_name: str, cols: tuple[str, ...], batch_size: int) -> list[sqlite3.Row]:
-        conn = self._require_conn()
-        return conn.execute(
-            f"SELECT id, {', '.join(cols)} FROM {table_name} WHERE synced = 0 ORDER BY id ASC LIMIT ?",
-            (int(batch_size),),
-        ).fetchall()
-
-    def _mark_synced_sync(self, table_name: str, row_ids: list[int], now_ms: int) -> None:
-        conn = self._require_conn()
-        placeholders = ", ".join("?" for _ in row_ids)
-        try:
-            conn.execute("BEGIN")
-            conn.execute(
-                f"UPDATE {table_name} SET synced = 1, synced_at_ms = ? WHERE id IN ({placeholders})",
-                [now_ms, *row_ids],
-            )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-
-    async def sync_pending_to_supabase(self, *, batch_size: int = 100) -> dict[str, int]:
-        """
-        Lit les événements `synced = 0` depuis SQLite, réalise un upsert idempotent vers Supabase,
-        et ne marque `synced = 1` qu'après confirmation réussie de Supabase.
-        """
-        if self._supabase_client is None:
-            return {"open_interest": 0, "funding_rates": 0, "liquidations": 0}
-
-        synced_counts = {"open_interest": 0, "funding_rates": 0, "liquidations": 0}
-        specs = (
-            (
-                "advanced_open_interest",
-                "market_type,symbol,exchange_ts_ms",
-                (
-                    "market_type", "symbol", "instrument_id", "oi_contracts", "oi_ccy",
-                    "oi_usd", "exchange_ts_ms", "received_ts_ms",
-                ),
-                "open_interest",
-            ),
-            (
-                "advanced_funding_rates",
-                "market_type,symbol,exchange_ts_ms,funding_time_ms",
-                (
-                    "market_type", "symbol", "instrument_id", "funding_rate", "next_funding_rate",
-                    "funding_time_ms", "next_funding_time_ms", "min_funding_rate", "max_funding_rate",
-                    "interest_rate", "method", "exchange_ts_ms", "received_ts_ms",
-                ),
-                "funding_rates",
-            ),
-            (
-                "advanced_liquidations",
-                "event_fingerprint",
-                (
-                    "market_type", "symbol", "instrument_id", "side", "pos_side",
-                    "bankruptcy_price", "size", "bankruptcy_loss", "exchange_ts_ms",
-                    "received_ts_ms", "event_fingerprint",
-                ),
-                "liquidations",
-            ),
-        )
-
-        for table_name, conflict_cols, cols, metric_key in specs:
-            async with self._db_lock:
-                rows = await self._run_db(self._read_pending_sync, table_name, cols, batch_size)
-
-            if not rows:
-                continue
-
-            row_ids = [int(r["id"]) for r in rows]
-            payload_rows = [{col: r[col] for col in cols} for r in rows]
-
-            def _do_upsert(tbl: str = table_name, data: list[dict[str, Any]] = payload_rows, conflict: str = conflict_cols) -> Any:
-                return (
-                    self._supabase_client.table(tbl)
-                    .upsert(data, on_conflict=conflict)
-                    .execute()
-                )
-
-            await asyncio.wait_for(
-                asyncio.to_thread(_do_upsert),
-                timeout=self._supabase_timeout_sec,
-            )
-
-            now_ms = int(time.time() * 1000)
-            async with self._db_lock:
-                await self._run_db(self._mark_synced_sync, table_name, row_ids, now_ms)
-            synced_counts[metric_key] = len(row_ids)
-
-        return synced_counts
-
-    def _purge_synced_sync(self, cutoff_ms: int) -> dict[str, int]:
-        deleted = {"open_interest": 0, "funding_rates": 0, "liquidations": 0}
-        mapping = (
-            ("advanced_open_interest", "open_interest"),
-            ("advanced_funding_rates", "funding_rates"),
-            ("advanced_liquidations", "liquidations"),
-        )
-        conn = self._require_conn()
-        try:
-            conn.execute("BEGIN")
-            for table_name, key in mapping:
-                cur = conn.execute(
-                    f"DELETE FROM {table_name} WHERE synced = 1 AND received_ts_ms < ?",
-                    (cutoff_ms,),
-                )
-                deleted[key] = cur.rowcount
-            conn.commit()
-            return deleted
-        except Exception:
-            conn.rollback()
-            raise
-
-    async def purge_synced_older_than(self, *, retention_days: int = 7, now_ms: int | None = None) -> dict[str, int]:
-        """Supprime uniquement les événements déjà synchronisés (`synced = 1`) dépassant la rétention."""
-        cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        cutoff_ms = cur_ms - (max(1, int(retention_days)) * 86_400_000)
-        async with self._db_lock:
-            return await self._run_db(self._purge_synced_sync, cutoff_ms)
 
     def _purge_local_expired_sync(self, cutoff_ms: int) -> dict[str, int]:
         deleted = {"open_interest": 0, "funding_rates": 0, "liquidations": 0}
@@ -500,13 +370,9 @@ class AdvancedMarketRepository:
 
     async def purge_local_expired(self, *, retention_days: int = 7, now_ms: int | None = None) -> dict[str, int]:
         """
-        Applique la politique de rétention locale `ADVANCED_RETENTION_DAYS` :
-        - Si Supabase est activé (`_supabase_client is not None`), ne supprime QUE les lignes `synced = 1`.
-        - Si Supabase est désactivé (`_supabase_client is None`), purge les lignes locales expirées
-          pour éviter une croissance illimitée du fichier SQLite.
+        Applique la politique de rétention locale `ADVANCED_RETENTION_DAYS` en supprimant
+        les lignes locales expirées pour éviter une croissance illimitée du fichier SQLite.
         """
-        if self._supabase_client is not None:
-            return await self.purge_synced_older_than(retention_days=retention_days, now_ms=now_ms)
         cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
         cutoff_ms = cur_ms - (max(1, int(retention_days)) * 86_400_000)
         async with self._db_lock:

@@ -413,7 +413,6 @@ async def main() -> None:
         if ENABLE_ADVANCED_PERSISTENCE:
             adv_repo = AdvancedMarketRepository(
                 sqlite_path=ADVANCED_SQLITE_PATH,
-                supabase_client=None,
             )
             advanced_persistence_worker = AdvancedPersistenceWorker(
                 repository=adv_repo,
