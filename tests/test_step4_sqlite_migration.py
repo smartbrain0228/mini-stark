@@ -63,7 +63,6 @@ from execution.exchange_interface import (
     ExchangeReconciliationOutcome,
 )
 from execution.execution_engine import ExecutionEngine
-from execution.order_manager import OrderManager
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
 from execution.trade_manager import TradeManager
@@ -238,10 +237,8 @@ def _make_dummy_orchestrator(
 ) -> SlotOrchestrator:
     pos_mgr = position_manager or PositionManager()
     risk_mgr = RiskManager()
-    ord_mgr = OrderManager(demo_gateway=None, live_gateway=None)
-    trd_mgr = TradeManager(order_manager=ord_mgr, exchange_adapter=None)
+    trd_mgr = TradeManager(exchange_adapter=None)
     exec_eng = ExecutionEngine(
-        order_manager=ord_mgr,
         position_manager=pos_mgr,
         risk_manager=risk_mgr,
         trade_manager=trd_mgr,
@@ -1314,12 +1311,10 @@ def test_cat11_zero_supabase_dependency_on_migrated_paths() -> None:
                         f"PaperJournalSyncWorker encore importé dans {rel_path}"
                     )
 
-    # Vérifie que DashboardManager et ConfigCommands s'instancient hors-ligne sans erreur
-    from storage.supabase import SUPABASE
+    # Vérifie que DashboardManager et ConfigCommands s'instancient hors-ligne sans Supabase
     from telegram.config_commands import ConfigCommands
     from telegram.dashboard_manager import DashboardManager
 
-    assert SUPABASE.is_connected is False
     cfg_cmd = ConfigCommands()
     assert isinstance(cfg_cmd._repository, SqliteSlotConfigRepository)
     dash = DashboardManager()

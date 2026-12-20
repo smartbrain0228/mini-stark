@@ -262,7 +262,7 @@ def format_exchange_error(
         f"⚠️ <b>EXCHANGE UPDATE FAILED</b>\n\n"
         f"<b>{symbol}</b> — <b>{str(side).upper()}</b>\n\n"
         f"Type : {action_type}{req_info}{cur_info}\n"
-        f"Exchange : Bybit\n"
+        f"Exchange : OKX\n"
         f"Mode : {mode.upper()}\n"
         f"Slot : <code>{slot_id}</code>\n\n"
         f"Erreur : <code>{error}</code>"

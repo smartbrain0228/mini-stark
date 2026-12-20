@@ -98,7 +98,7 @@ class SystemCommands:
         lines = [
             "📖 <b>GUIDE DU CENTRE DE CONTRÔLE TELEGRAM</b>",
             "━━━━━━━━━━━━━━━━━━━━",
-            "Ce bot Telegram est votre terminal de trading interactif Bybit V5.",
+            "Ce bot Telegram est votre terminal de trading interactif OKX (Paper & Demo).",
             "",
             "<b>NAVIGATION & SUPERVISION</b>",
             "• <code>/start</code> : Dashboard interactif principal",
@@ -108,7 +108,7 @@ class SystemCommands:
             "• <code>/signals</code> : Derniers signaux SMC générés",
             "• <code>/trades</code> : Historique des trades clôturés",
             "• <code>/capital</code> : Rapport instantané d'allocation du capital",
-            "• <code>/health</code> : Bilan de santé des composants (Bybit, Supabase, WS)",
+            "• <code>/health</code> : Bilan de santé des composants (SQLite, OKX Demo, WS)",
             "• <code>/streams</code> : État des flux WebSocket Spot et Futures",
             "",
             "<b>CONFIGURATION PROGRESSIVE</b>",

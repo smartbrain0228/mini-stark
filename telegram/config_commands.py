@@ -363,7 +363,7 @@ class ConfigCommands:
     ) -> None:
         """
         Affiche la liste récapitulative des slots actuellement configurés et leur état runtime.
-        Opération purement informative (read-only, aucune écriture Supabase).
+        Opération purement informative (read-only, aucune écriture SQLite).
         """
         user_id = update.effective_user.id if update.effective_user else "default"
         self.cancel_waiting_input(user_id)
@@ -394,7 +394,7 @@ class ConfigCommands:
         lines = ["📋 <b>SLOTS CONFIGURÉS</b>\n"]
 
         if total_configured == 0:
-            lines.append("<i>Aucun slot n'est actuellement configuré dans Supabase.</i>\n")
+            lines.append("<i>Aucun slot n'est actuellement configuré dans SQLite.</i>\n")
         else:
             if configured_demo:
                 lines.append("🧪 <b>DEMO</b>\n")
@@ -450,7 +450,7 @@ class ConfigCommands:
     ) -> None:
         """
         Affiche l'état réel des flux WebSocket Spot (et Futures).
-        Opération purement informative (read-only, aucune écriture Supabase ni ordre Binance).
+        Opération purement informative (read-only, aucune écriture SQLite ni ordre OKX).
         """
         user_id = update.effective_user.id if update.effective_user else "default"
         self.cancel_waiting_input(user_id)
@@ -1073,11 +1073,11 @@ class ConfigCommands:
                 draft_config = await self._get_or_init_slot_config(slot)
 
             try:
-                # 1. Écriture dans Supabase
+                # 1. Écriture dans SQLite local
                 await self._repository.update(slot=slot, config=draft_config)
                 # 2. Nettoyage du brouillon en mémoire
                 self._drafts.pop(draft_key, None)
-                # 3. Relecture réelle depuis Supabase
+                # 3. Relecture réelle depuis SQLite local
                 reloaded = await self._repository.get(slot=slot)
                 if reloaded is None:
                     reloaded = draft_config
@@ -1114,7 +1114,7 @@ class ConfigCommands:
 
                 executed_count = await self._count_executed_trades_for_slot(slot)
                 saved_text = (
-                    "✅ <b>CONFIGURATION ENREGISTRÉE AVEC SUCCÈS DANS SUPABASE !</b>\n\n"
+                    "✅ <b>CONFIGURATION ENREGISTRÉE AVEC SUCCÈS DANS SQLITE !</b>\n\n"
                     + self._format_slot_display(
                         slot=slot,
                         config=reloaded,
@@ -1131,7 +1131,7 @@ class ConfigCommands:
             except Exception as exc:
                 executed_count = await self._count_executed_trades_for_slot(slot)
                 err_text = (
-                    f"❌ <b>Erreur lors de l'enregistrement dans Supabase :</b> {exc}\n\n"
+                    f"❌ <b>Erreur lors de l'enregistrement dans SQLite :</b> {exc}\n\n"
                     + self._format_slot_display(
                         slot=slot,
                         config=draft_config,
@@ -1154,7 +1154,7 @@ class ConfigCommands:
             draft_key = self._get_draft_key(user_id, slot_id)
             # Abandon des modifications temporaires
             self._drafts.pop(draft_key, None)
-            # Relecture directe de la configuration existante dans Supabase
+            # Relecture directe de la configuration existante dans SQLite local
             original_config = await self._get_or_init_slot_config(slot)
 
             executed_count = await self._count_executed_trades_for_slot(slot)

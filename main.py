@@ -57,7 +57,6 @@ from core.slot_orchestrator import (
 from core.startup import resync_open_positions
 from execution import (
     ExecutionEngine,
-    OrderManager,
     PositionManager,
     RiskManager,
     TradeManager,
@@ -155,10 +154,6 @@ async def main() -> None:
 
     position_manager = PositionManager()
     risk_manager = RiskManager()
-    order_manager = OrderManager(
-        demo_gateway=None,
-        live_gateway=None,
-    )
 
     okx_gateway = None
     okx_lifecycle = None
@@ -214,12 +209,10 @@ async def main() -> None:
         demo_gateway = okx_gateway
 
     trade_manager = TradeManager(
-        order_manager=order_manager,
         exchange_adapter=okx_adapter,
     )
 
     execution_engine = ExecutionEngine(
-        order_manager=order_manager,
         position_manager=position_manager,
         risk_manager=risk_manager,
         trade_manager=trade_manager,

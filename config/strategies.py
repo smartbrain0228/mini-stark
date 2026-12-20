@@ -36,25 +36,13 @@ STRATEGIES: Final[tuple[Strategy, ...]] = (
         id=2,
         code="strategy_2",
         name="Strategy_2",
-        description="À définir",
+        description="Sweep + MSS + Breaker Block + FVG + Retest",
     ),
     Strategy(
         id=3,
         code="strategy_3",
         name="Strategy_3",
-        description="À définir",
-    ),
-    Strategy(
-        id=4,
-        code="strategy_4",
-        name="Strategy_4",
-        description="À définir",
-    ),
-    Strategy(
-        id=5,
-        code="strategy_5",
-        name="Strategy_5",
-        description="À définir",
+        description="Emplacement réservé — non implémentée",
     ),
 )
 

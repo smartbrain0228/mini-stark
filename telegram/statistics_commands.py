@@ -46,7 +46,7 @@ class StatisticsCommands:
         context: ContextTypes.DEFAULT_TYPE,
     ) -> None:
         """
-        Calcule et affiche le Win Rate réel depuis Supabase.
+        Calcule et affiche le Win Rate réel depuis SQLite local.
         """
         if self._dashboard is not None and getattr(self._dashboard, "_trade_repository", None) is not None:
             try:
@@ -56,7 +56,13 @@ class StatisticsCommands:
                 if total == 0:
                     text = "🏆 <b>WIN RATE</b>\n━━━━━━━━━━━━━━━━━━━━\n<i>Aucun trade clôturé pour calculer le win rate.</i>"
                 else:
-                    wins = sum(1 for t in closed if (getattr(t, "realized_pnl", 0.0) or 0.0) > 0)
+                    def _trade_pnl(t: Any) -> float:
+                        raw = getattr(t, "net_pnl", None)
+                        if raw is None:
+                            raw = getattr(t, "pnl", None)
+                        return float(raw) if raw is not None else 0.0
+
+                    wins = sum(1 for t in closed if _trade_pnl(t) > 0)
                     wr = (wins / total) * 100.0
                     text = (
                         f"🏆 <b>PERFORMANCES & WIN RATE</b>\n"

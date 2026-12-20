@@ -31,7 +31,7 @@ class AdminCommands:
         text = (
             "📄 <b>JOURNAUX DU SYSTÈME</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
-            "Les logs structurés sont enregistrés dans le flux standard et persistés dans Supabase.\n"
+            "Les logs structurés sont enregistrés dans le flux standard local.\n"
             "Pour surveiller les erreurs en direct, consultez le terminal serveur ou la commande <code>/health</code>."
         )
         if update.message is not None:
@@ -61,7 +61,7 @@ class AdminCommands:
         context: ContextTypes.DEFAULT_TYPE,
     ) -> None:
         """
-        Vérifie les connexions Bybit, Supabase et WebSockets.
+        Vérifie les connexions OKX, SQLite local et WebSockets.
         """
         if self._dashboard is not None:
             await self._dashboard.show_health(update)
@@ -75,7 +75,7 @@ class AdminCommands:
         context: ContextTypes.DEFAULT_TYPE,
     ) -> None:
         """
-        Recharge toutes les configurations de slots depuis Supabase.
+        Recharge toutes les configurations de slots depuis SQLite local.
         """
         count = 0
         if self._dashboard is not None and getattr(self._dashboard, "_orchestrator", None) is not None:
@@ -104,7 +104,7 @@ class AdminCommands:
         Affiche la version du bot.
         """
         text = (
-            "🤖 <b>Bybit V5 Trading Bot — Telegram Front-End</b>\n"
+            "🤖 <b>Mini-Stark OKX Trading Bot — Telegram Front-End</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "• Version : <code>1.2.0 (Senior Multi-Slots Edition)</code>\n"
             "• Architecture : SMC (Smart Money Concepts) + Dual Timeframe\n"

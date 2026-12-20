@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import logging
+from pathlib import Path
+import sqlite3
 from typing import Any
 
 from telegram import Update
@@ -19,10 +21,14 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import ContextTypes
 
+from config.settings import (
+    PAPER_SQLITE_PATH,
+    SLOT_CONFIG_SQLITE_PATH,
+    TRADING_STATE_SQLITE_PATH,
+)
 from config.trading_mode import TradingEnvironment
 from core.models.slot import Slot
 from core.slot_registry import ALL_SLOTS, DEMO_SLOTS, LIVE_SLOTS, PAPER_SLOTS, get_slot
-from storage.supabase import SUPABASE
 from telegram.auth import is_authorized
 from telegram.menus import TelegramMenus
 
@@ -144,23 +150,70 @@ class DashboardManager:
     # VUE 1 : DASHBOARD PRINCIPAL (/start, /status)
     # ==========================================================
 
+    @staticmethod
+    def _check_sqlite_db_ro(db_path: str | None) -> bool:
+        """Vérifie en lecture seule qu'une base SQLite locale existe et répond à SELECT 1."""
+        if not db_path:
+            return False
+        try:
+            p = Path(db_path)
+            if not p.is_file():
+                return False
+            conn = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True, timeout=2.0)
+            try:
+                conn.execute("SELECT 1").fetchone()
+            finally:
+                conn.close()
+            return True
+        except Exception:
+            return False
+
+    def _check_local_sqlite_health(self) -> tuple[bool, dict[str, bool]]:
+        """Contrôle réel en lecture seule des 3 bases SQLite locales indispensables."""
+        trade_db = getattr(self._trade_repository, "sqlite_path", None) or TRADING_STATE_SQLITE_PATH
+        paper_db = PAPER_SQLITE_PATH
+        slots_db = SLOT_CONFIG_SQLITE_PATH
+        if self._orchestrator is not None:
+            paper_engine = getattr(self._orchestrator, "_paper_engine", None)
+            paper_repo = getattr(paper_engine, "_repository", None) if paper_engine is not None else None
+            if paper_repo is not None:
+                paper_db = getattr(paper_repo, "_sqlite_path", None) or paper_db
+            slot_repo = getattr(self._orchestrator, "_slot_config_repo", None)
+            if slot_repo is not None:
+                slots_db = getattr(slot_repo, "_sqlite_path", None) or slots_db
+
+        checks = {
+            "trading_state.db": self._check_sqlite_db_ro(trade_db),
+            "paper_trading.db": self._check_sqlite_db_ro(paper_db),
+            "slot_configs.db": self._check_sqlite_db_ro(slots_db),
+        }
+        return all(checks.values()), checks
+
+    @staticmethod
+    def _extract_trade_pnl(trade: Any) -> float:
+        """Lit le PnL d'un Trade (`net_pnl` prioritaire, puis fallback `pnl`)."""
+        raw = getattr(trade, "net_pnl", None)
+        if raw is None:
+            raw = getattr(trade, "pnl", None)
+        if raw is None:
+            return 0.0
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 0.0
+
     async def build_dashboard_text(self) -> str:
         """Construit le texte dynamique du Dashboard avec les données réelles."""
         uptime = self._format_uptime()
 
-        # État Supabase
-        supabase_ok = False
-        try:
-            supabase_ok = await SUPABASE.health_check()
-        except Exception:
-            pass
-        sb_icon = "🟢 Connecté" if supabase_ok else "🔴 Erreur"
+        # État des bases SQLite locales (lecture seule)
+        sqlite_ok, _ = self._check_local_sqlite_health()
+        db_icon = "🟢 En ligne" if sqlite_ok else "🔴 Indisponible"
 
-        # État Passereaux Bybit (vérification passive)
+        # État passerelle OKX Demo (vérification passive ; LIVE verrouillé)
         demo_ok = self._demo_gateway is not None
-        live_ok = self._live_gateway is not None
-        demo_gw_icon = "🟢 En ligne" if demo_ok else "🔴 Hors ligne"
-        live_gw_icon = "🟢 En ligne" if live_ok else "🔴 Hors ligne"
+        demo_gw_icon = "🟢 Configurée" if demo_ok else "🔴 Hors ligne"
+        live_gw_icon = "🔒 Verrouillé"
 
         # Compteurs Slots PAPER, DEMO et LIVE
         paper_active = 0
@@ -210,10 +263,10 @@ class DashboardManager:
             "━━━━━━━━━━━━━━━━━━━━",
             "🟢 <b>System :</b> ONLINE",
             f"⏱️ <b>Uptime :</b> <code>{uptime}</code>",
-            f"💾 <b>Supabase :</b> {sb_icon}",
+            f"💾 <b>SQLite Local :</b> {db_icon}",
             "🤖 <b>Telegram :</b> 🟢 Opérationnel",
             "",
-            "🏦 <b>BYBIT GATEWAYS</b>",
+            "🏦 <b>OKX GATEWAY</b>",
             f"• 🧪 DEMO : {demo_gw_icon}",
             f"• 🔴 LIVE : {live_gw_icon}",
             "",
@@ -796,7 +849,7 @@ class DashboardManager:
     # ==========================================================
 
     async def show_trades(self, update: Update, period: str = "today") -> None:
-        """Affiche l'historique des trades clôturés depuis Supabase."""
+        """Affiche l'historique des trades clôturés depuis SQLite local."""
         trades_list = []
         if self._trade_repository is not None:
             try:
@@ -828,7 +881,7 @@ class DashboardManager:
                 is_live = getattr(getattr(t, "slot", None), "trading_mode", None) == TradingEnvironment.LIVE
                 tag = "🔴" if is_live else "🧪"
                 side = getattr(getattr(t, "side", None), "value", str(t.side))
-                pnl = getattr(t, "realized_pnl", 0.0) or 0.0
+                pnl = self._extract_trade_pnl(t)
                 sign = "+" if pnl >= 0 else ""
                 lines.append(f"{tag} <b>{t.symbol}</b> ({slot_id})")
                 lines.append(f"• Direction : {side} | Sortie : {getattr(t, 'exit_price', 'N/A')}")
@@ -851,32 +904,29 @@ class DashboardManager:
 
     async def show_health(self, update: Update) -> None:
         """Affiche le bilan de santé complet de tous les composants système."""
-        # 1. Supabase
-        sb_ok = False
-        try:
-            sb_ok = await SUPABASE.health_check()
-        except Exception:
-            pass
-        sb_status = "🟢 En ligne" if sb_ok else "🔴 Indisponible"
+        # 1. Bases SQLite locales (lecture seule)
+        sqlite_ok, db_checks = self._check_local_sqlite_health()
+        sqlite_status = "🟢 En ligne" if sqlite_ok else "🔴 Indisponible"
+        db_lines = [
+            f"  • {name} : {'🟢 OK' if ok else '🔴 Indisponible'}"
+            for name, ok in db_checks.items()
+        ]
 
-        # 2. Gateways Bybit (ping réseau)
+        # 2. Passerelle OKX Demo (LIVE strictement verrouillé)
         demo_status = "🔴 Inactif"
         if self._demo_gateway is not None:
             try:
-                await self._demo_gateway.ping()
-                demo_status = "🟢 Connecté"
+                if hasattr(self._demo_gateway, "ping"):
+                    await self._demo_gateway.ping()
+                    demo_status = "🟢 Connecté"
+                else:
+                    demo_status = "🟡 Configuré"
             except Exception:
                 demo_status = "🔴 Erreur Réseau"
 
-        live_status = "🔴 Inactif"
-        if self._live_gateway is not None:
-            try:
-                await self._live_gateway.ping()
-                live_status = "🟢 Connecté"
-            except Exception:
-                live_status = "🔴 Erreur Réseau"
+        live_status = "🔒 Verrouillé (LIVE désactivé)"
 
-        # 3. WebSockets
+        # 3. WebSockets OKX
         spot_ws_status = "🟢 Actif" if (self._spot_ws and getattr(self._spot_ws, "is_connected", True)) else "🟡 En attente"
         futures_ws_status = "🟢 Actif" if (self._futures_ws and getattr(self._futures_ws, "is_connected", True)) else "🟡 En attente"
 
@@ -884,11 +934,12 @@ class DashboardManager:
             "🩺 <b>DIAGNOSTIC SANTÉ INFRASTRUCTURE</b>",
             "━━━━━━━━━━━━━━━━━━━━",
             "• 🤖 Telegram Bot : 🟢 Opérationnel",
-            f"• 💾 Supabase Storage : {sb_status}",
-            f"• 🧪 Bybit DEMO Gateway : {demo_status}",
-            f"• 🔴 Bybit LIVE Gateway : {live_status}",
-            f"• 📡 WS Bybit Spot : {spot_ws_status}",
-            f"• 📡 WS Bybit Futures : {futures_ws_status}",
+            f"• 💾 SQLite Local : {sqlite_status}",
+            *db_lines,
+            f"• 🧪 OKX DEMO Gateway : {demo_status}",
+            f"• 🔴 OKX LIVE : {live_status}",
+            f"• 📡 WS OKX Spot : {spot_ws_status}",
+            f"• 📡 WS OKX Futures : {futures_ws_status}",
             "• ⚙️ Trading Engine : 🟢 Prêt",
             "━━━━━━━━━━━━━━━━━━━━",
             f"🕐 <i>Snapshot : {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')}</i>",
@@ -1117,8 +1168,8 @@ class DashboardManager:
             ]
             spot_conn = getattr(self._spot_ws, "is_connected", True) if self._spot_ws else False
             fut_conn = getattr(self._futures_ws, "is_connected", True) if self._futures_ws else False
-            lines.append(f"• WS Bybit Spot : {'🟢 Connecté' if spot_conn else '🔴 Déconnecté'}")
-            lines.append(f"• WS Bybit Futures : {'🟢 Connecté' if fut_conn else '🔴 Déconnecté'}")
+            lines.append(f"• WS OKX Spot : {'🟢 Connecté' if spot_conn else '🔴 Déconnecté'}")
+            lines.append(f"• WS OKX Futures : {'🟢 Connecté' if fut_conn else '🔴 Déconnecté'}")
             text = "\n".join(lines)
             markup = TelegramMenus.back_to_dashboard_menu()
             await self._safe_edit_message(query, text=text, parse_mode="HTML", reply_markup=markup)

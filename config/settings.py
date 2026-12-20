@@ -53,15 +53,15 @@ APP_DEBUG = (
 
 
 # ==========================================================
-# EXECUTION EXCHANGE, BYBIT & OKX DEMO
+# EXECUTION EXCHANGE — OKX DEMO
 # ==========================================================
 
-SUPPORTED_EXECUTION_EXCHANGES: tuple[str, ...] = ("BYBIT", "OKX")
+SUPPORTED_EXECUTION_EXCHANGES: tuple[str, ...] = ("OKX",)
 SUPPORTED_OKX_TD_MODES: tuple[str, ...] = ("isolated", "cross")
 
 
 def resolve_execution_exchange(raw: str | None = None) -> str:
-    """Résout et valide l'exchange d'exécution ('BYBIT' ou 'OKX')."""
+    """Résout et valide l'exchange d'exécution ('OKX')."""
     value = (raw if raw is not None else os.environ.get("EXECUTION_EXCHANGE", "OKX")).strip().upper()
     if value not in SUPPORTED_EXECUTION_EXCHANGES:
         raise ValueError(
@@ -88,12 +88,6 @@ def resolve_enable_live_trading(raw: str | None = None) -> bool:
 
 EXECUTION_EXCHANGE: str = resolve_execution_exchange()
 ENABLE_LIVE_TRADING: bool = resolve_enable_live_trading()
-
-BYBIT_DEMO_API_KEY = os.environ.get("BYBIT_DEMO_API_KEY", "").strip()
-BYBIT_DEMO_API_SECRET = os.environ.get("BYBIT_DEMO_API_SECRET", "").strip()
-
-BYBIT_LIVE_API_KEY = os.environ.get("BYBIT_LIVE_API_KEY", "").strip()
-BYBIT_LIVE_API_SECRET = os.environ.get("BYBIT_LIVE_API_SECRET", "").strip()
 
 # Configuration centralisée OKX (noms officiels .env + compatibilité interne OKX_DEMO_*)
 OKX_API_KEY: str = (
@@ -160,17 +154,8 @@ PAPER_SQLITE_PATH: str = (
 )
 PAPER_SQLITE_BUSY_TIMEOUT_MS: int = int(os.environ.get("PAPER_SQLITE_BUSY_TIMEOUT_MS", "5000"))
 PAPER_SQLITE_BATCH_SIZE: int = int(os.environ.get("PAPER_SQLITE_BATCH_SIZE", "100"))
-ENABLE_PAPER_JOURNAL_SYNC: bool = (
-    os.environ.get("ENABLE_PAPER_JOURNAL_SYNC", "False").strip().lower() in ("1", "true", "yes")
-)
-PAPER_JOURNAL_SYNC_INTERVAL_SEC: float = float(
-    os.environ.get("PAPER_JOURNAL_SYNC_INTERVAL_SEC", "10.0")
-)
-PAPER_JOURNAL_SYNC_BATCH_SIZE: int = int(
-    os.environ.get("PAPER_JOURNAL_SYNC_BATCH_SIZE", "50")
-)
 ENABLE_LOCAL_SLOT_CONFIGS: bool = (
-    os.environ.get("ENABLE_LOCAL_SLOT_CONFIGS", "False").strip().lower() in ("1", "true", "yes")
+    os.environ.get("ENABLE_LOCAL_SLOT_CONFIGS", "True").strip().lower() in ("1", "true", "yes")
 )
 SLOT_CONFIG_SQLITE_PATH: str = (
     os.environ.get("SLOT_CONFIG_SQLITE_PATH", "data/slot_configs.db").strip() or "data/slot_configs.db"
@@ -184,23 +169,6 @@ TRADING_STATE_SQLITE_BUSY_TIMEOUT_MS: int = int(os.environ.get("TRADING_STATE_SQ
 
 
 # ==========================================================
-# SUPABASE
-# ==========================================================
-
-SUPABASE_URL: str = os.environ.get("SUPABASE_URL", "").strip()
-SUPABASE_PUBLISHABLE_KEY: str = os.environ.get("SUPABASE_PUBLISHABLE_KEY", "").strip()
-SUPABASE_SECRET_KEY: str = os.environ.get("SUPABASE_SECRET_KEY", "").strip()
-DATABASE_URL: str = os.environ.get("DATABASE_URL", "").strip()
-SUPABASE_KEY: str = (
-    SUPABASE_SECRET_KEY
-    or SUPABASE_PUBLISHABLE_KEY
-    or os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-    or os.environ.get("SUPABASE_ANON_KEY", "").strip()
-    or os.environ.get("SUPABASE_KEY", "").strip()
-)
-
-
-# ==========================================================
 # TELEGRAM
 # ==========================================================
 
@@ -209,15 +177,15 @@ TELEGRAM_CHAT_ID: str = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 
 # ==========================================================
-# MARKET DATA PROVIDER (BYBIT_PYTHON | OKX_PYTHON)
+# MARKET DATA PROVIDER (OKX_PYTHON)
 # ==========================================================
 
 
 def resolve_market_data_provider(raw: str | None = None) -> str:
     value = (raw if raw is not None else os.environ.get("MARKET_DATA_PROVIDER", "OKX_PYTHON")).strip().upper()
-    if value not in ("BYBIT_PYTHON", "OKX_PYTHON"):
+    if value != "OKX_PYTHON":
         raise ValueError(
-            f"MARKET_DATA_PROVIDER invalide '{value}': attendu 'BYBIT_PYTHON' ou 'OKX_PYTHON'."
+            f"MARKET_DATA_PROVIDER invalide '{value}': attendu 'OKX_PYTHON'."
         )
     return value
 

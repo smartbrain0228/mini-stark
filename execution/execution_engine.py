@@ -19,7 +19,6 @@ from execution.exchange_interface import (
     ExchangeExecutionSummary,
     ExchangeOrderSubmissionResult,
 )
-from execution.order_manager import OrderManager
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
 from execution.trade_manager import TradeManager
@@ -109,12 +108,10 @@ class ExecutionEngine:
         trade_repository: TradeRepository,
         exchange_adapter: ExchangeExecutionInterface | None = None,
         okx_adapter: ExchangeExecutionInterface | None = None,
-        order_manager: OrderManager | None = None,
         okx_sizing_adapter: Any | None = None,
         okx_td_mode: str = "isolated",
         execution_exchange: str = "OKX",
     ) -> None:
-        self._orders = order_manager
         self._positions = position_manager
         self._risk = risk_manager
         self._trade_manager = trade_manager

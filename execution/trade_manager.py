@@ -9,7 +9,6 @@ from execution.exchange_interface import (
     ExchangeConditionalMutationOutcome,
     ExchangeExecutionInterface,
 )
-from execution.order_manager import OrderManager
 from risk_management.atr import calculate_atr
 from risk_management.take_profit.engine import DynamicTakeProfitEngine
 from risk_management.take_profit.metrics import TakeProfitMetrics
@@ -39,11 +38,9 @@ class TradeManager:
 
     def __init__(
         self,
-        order_manager: OrderManager | None = None,
         *,
         exchange_adapter: ExchangeExecutionInterface | None = None,
     ) -> None:
-        self._orders = order_manager
         self._adapter: ExchangeExecutionInterface | None = exchange_adapter
         self._orchestrator: Any | None = None
 
