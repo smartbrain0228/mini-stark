@@ -821,7 +821,7 @@ class SlotOrchestrator:
             ):
                 continue
 
-            # 4. Vérification du timeframe pertinent pour ce trade/slot
+            # 4. Vérification du timeframe pertinent à partir du snapshot figé de la position
             config = ctx.config
             relevant_timeframes: set[str] = set()
 
@@ -829,12 +829,20 @@ class SlotOrchestrator:
             if trade.timeframe_profile and trade.timeframe_profile.ltf:
                 relevant_timeframes.add(trade.timeframe_profile.ltf.lower())
 
-            # Timeframe de monitoring Dynamic SL si configuré
-            if config and config.dynamic_stop_loss_enabled and config.stop_loss_monitor_timeframe:
+            from risk_management.tp_sl_policy import TpSlPolicySnapshot
+
+            trade_policy = TpSlPolicySnapshot.from_json(
+                getattr(trade, "tp_sl_policy_json", None)
+            )
+            dyn_sl_active = trade_policy.enable_break_even or trade_policy.enable_trailing_stop
+            dyn_tp_active = trade_policy.enable_dynamic_tp
+
+            # Timeframe de monitoring Dynamic SL uniquement si le snapshot figé du trade l'active
+            if dyn_sl_active and config and config.stop_loss_monitor_timeframe:
                 relevant_timeframes.add(config.stop_loss_monitor_timeframe.lower())
 
-            # Timeframe de monitoring Dynamic TP si configuré
-            if config and config.dynamic_take_profit_enabled and config.take_profit_monitor_timeframe:
+            # Timeframe de monitoring Dynamic TP uniquement si le snapshot figé du trade l'active
+            if dyn_tp_active and config and config.take_profit_monitor_timeframe:
                 relevant_timeframes.add(config.take_profit_monitor_timeframe.lower())
 
             if event_tf not in relevant_timeframes:

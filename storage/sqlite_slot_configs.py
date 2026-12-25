@@ -50,7 +50,7 @@ class SqliteSlotConfigRepository:
     Compatible avec l'interface asynchrone de SlotConfigRepository.
     """
 
-    SCHEMA_VERSION = "1"
+    SCHEMA_VERSION = "2"
 
     def __init__(
         self,
@@ -106,12 +106,67 @@ class SqliteSlotConfigRepository:
                 stop_loss_monitor_timeframe TEXT NULL,
                 dynamic_take_profit_enabled INTEGER NOT NULL,
                 take_profit_monitor_timeframe TEXT NULL,
+                tp_sl_mode TEXT NOT NULL DEFAULT 'FIXED',
+                break_even_enabled INTEGER NOT NULL DEFAULT 0,
+                trailing_stop_enabled INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
             """
         )
         conn.commit()
+
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        """
+        Migration additive et idempotente v1 -> v2 :
+        - tp_sl_mode ('FIXED' | 'DYNAMIC')
+        - break_even_enabled (0 | 1)
+        - trailing_stop_enabled (0 | 1)
+        Backfill conservateur depuis dynamic_stop_loss_enabled / dynamic_take_profit_enabled.
+        """
+        cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(slot_configs);").fetchall()
+        }
+        needs_mode = "tp_sl_mode" not in cols
+        needs_be = "break_even_enabled" not in cols
+        needs_trail = "trailing_stop_enabled" not in cols
+        if not (needs_mode or needs_be or needs_trail):
+            return
+        try:
+            conn.execute("BEGIN")
+            if needs_mode:
+                conn.execute(
+                    "ALTER TABLE slot_configs ADD COLUMN tp_sl_mode TEXT NOT NULL DEFAULT 'FIXED';"
+                )
+                conn.execute(
+                    """
+                    UPDATE slot_configs
+                    SET tp_sl_mode = CASE
+                        WHEN dynamic_stop_loss_enabled = 1 OR dynamic_take_profit_enabled = 1 THEN 'DYNAMIC'
+                        ELSE 'FIXED'
+                    END
+                    """
+                )
+            if needs_be:
+                conn.execute(
+                    "ALTER TABLE slot_configs ADD COLUMN break_even_enabled INTEGER NOT NULL DEFAULT 0;"
+                )
+                conn.execute(
+                    "UPDATE slot_configs SET break_even_enabled = dynamic_stop_loss_enabled;"
+                )
+            if needs_trail:
+                conn.execute(
+                    "ALTER TABLE slot_configs ADD COLUMN trailing_stop_enabled INTEGER NOT NULL DEFAULT 0;"
+                )
+                conn.execute(
+                    "UPDATE slot_configs SET trailing_stop_enabled = dynamic_stop_loss_enabled;"
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     def _initialize_sync(self) -> None:
         if self._conn is not None:
@@ -125,8 +180,9 @@ class SqliteSlotConfigRepository:
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms};")
         self._create_schema(conn)
+        self._migrate_schema(conn)
         conn.execute(
-            "INSERT OR IGNORE INTO slot_config_meta (key, value, updated_at) VALUES (?, ?, ?)",
+            "INSERT OR REPLACE INTO slot_config_meta (key, value, updated_at) VALUES (?, ?, ?)",
             ("schema_version", self.SCHEMA_VERSION, _utc_now_iso()),
         )
         conn.commit()
@@ -205,6 +261,9 @@ class SqliteSlotConfigRepository:
             sl_tf,
             1 if config.dynamic_take_profit_enabled else 0,
             tp_tf,
+            str(config.tp_sl_mode).upper(),
+            1 if config.break_even_enabled else 0,
+            1 if config.trailing_stop_enabled else 0,
             now_iso,
             now_iso,
         )
@@ -274,6 +333,9 @@ class SqliteSlotConfigRepository:
             stop_loss_monitor_timeframe=sl_tf,
             dynamic_take_profit_enabled=bool(row["dynamic_take_profit_enabled"]),
             take_profit_monitor_timeframe=tp_tf,
+            tp_sl_mode=(str(row["tp_sl_mode"]).upper() if "tp_sl_mode" in row.keys() else None),
+            break_even_enabled=(bool(row["break_even_enabled"]) if "break_even_enabled" in row.keys() else None),
+            trailing_stop_enabled=(bool(row["trailing_stop_enabled"]) if "trailing_stop_enabled" in row.keys() else None),
         )
 
     # ==========================================================
@@ -294,8 +356,9 @@ class SqliteSlotConfigRepository:
                         timeframe_roles_json, execution_mode, capital_max, risk_type, risk_max,
                         leverage_max, max_positions, max_trades, dynamic_stop_loss_enabled,
                         stop_loss_monitor_timeframe, dynamic_take_profit_enabled,
-                        take_profit_monitor_timeframe, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        take_profit_monitor_timeframe, tp_sl_mode, break_even_enabled,
+                        trailing_stop_enabled, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     vals,
                 )
@@ -307,8 +370,9 @@ class SqliteSlotConfigRepository:
                         timeframe_roles_json, execution_mode, capital_max, risk_type, risk_max,
                         leverage_max, max_positions, max_trades, dynamic_stop_loss_enabled,
                         stop_loss_monitor_timeframe, dynamic_take_profit_enabled,
-                        take_profit_monitor_timeframe, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        take_profit_monitor_timeframe, tp_sl_mode, break_even_enabled,
+                        trailing_stop_enabled, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(slot_id) DO UPDATE SET
                         asset_symbol = excluded.asset_symbol,
                         strategy_code = excluded.strategy_code,
@@ -325,6 +389,9 @@ class SqliteSlotConfigRepository:
                         stop_loss_monitor_timeframe = excluded.stop_loss_monitor_timeframe,
                         dynamic_take_profit_enabled = excluded.dynamic_take_profit_enabled,
                         take_profit_monitor_timeframe = excluded.take_profit_monitor_timeframe,
+                        tp_sl_mode = excluded.tp_sl_mode,
+                        break_even_enabled = excluded.break_even_enabled,
+                        trailing_stop_enabled = excluded.trailing_stop_enabled,
                         updated_at = excluded.updated_at
                     """,
                     vals,

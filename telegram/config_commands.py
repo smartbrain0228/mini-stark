@@ -348,8 +348,10 @@ class ConfigCommands:
             f"• <b>Type :</b> <code>{config.risk_type.value.upper()}</code>\n"
             f"• <b>Risque max :</b> <code>{config.risk_max:g} {risk_unit}</code>\n"
             f"• <b>Levier max :</b> <code>{config.leverage_max}x</code>\n\n"
-            f"🛡️ <b>GESTION DYNAMIQUE</b>\n"
-            f"• <b>Dynamic SL :</b> {'✅ Activé' if config.dynamic_stop_loss_enabled else '❌ Désactivé'}\n"
+            f"🛡️ <b>GESTION TP/SL (NOUVELLES POSITIONS)</b>\n"
+            f"• <b>Mode :</b> <b>{config.tp_sl_mode}</b>\n"
+            f"• <b>Break-Even :</b> {'✅ Activé' if config.break_even_enabled else '❌ Désactivé'}\n"
+            f"• <b>Trailing Stop :</b> {'✅ Activé' if config.trailing_stop_enabled else '❌ Désactivé'}\n"
             f"• <b>SL Monitor :</b> <code>{sl_mon}</code>\n"
             f"• <b>Dynamic TP :</b> {'✅ Activé' if config.dynamic_take_profit_enabled else '❌ Désactivé'}\n"
             f"• <b>TP Monitor :</b> <code>{tp_mon}</code>\n"
@@ -889,6 +891,13 @@ class ConfigCommands:
                     parse_mode="HTML",
                     reply_markup=TelegramMenus.max_positions_choices_menu(slot_id),
                 )
+            elif field == "tp_sl_mode":
+                await self._safe_edit_message(
+                    query,
+                    text=f"🛡️ <b>Choisir le mode TP/SL pour {slot_id} :</b>\n<i>(S'applique uniquement aux nouvelles positions.)</i>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.tp_sl_mode_choices_menu(slot_id),
+                )
             elif field == "max_trades":
                 await self._safe_edit_message(
                     query,
@@ -906,11 +915,25 @@ class ConfigCommands:
             current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
 
             # Cloner pour modification dans le draft
+            tp_sl_mode = current_config.tp_sl_mode
+            be_enabled = current_config.break_even_enabled
+            trail_enabled = current_config.trailing_stop_enabled
             dsl = current_config.dynamic_stop_loss_enabled
             dtp = current_config.dynamic_take_profit_enabled
 
             if toggle_field == "dsl":
                 dsl = not dsl
+                be_enabled = dsl
+                trail_enabled = dsl
+                tp_sl_mode = "DYNAMIC" if (dsl or dtp) else "FIXED"
+            elif toggle_field == "be":
+                be_enabled = not be_enabled
+                if not be_enabled:
+                    trail_enabled = False
+                dsl = be_enabled or trail_enabled
+            elif toggle_field == "trail":
+                trail_enabled = not trail_enabled
+                dsl = be_enabled or trail_enabled
             elif toggle_field == "dtp":
                 dtp = not dtp
 
@@ -932,6 +955,9 @@ class ConfigCommands:
                     dynamic_take_profit_enabled=dtp,
                     stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
                     take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
+                    tp_sl_mode=tp_sl_mode,
+                    break_even_enabled=be_enabled,
+                    trailing_stop_enabled=trail_enabled,
                 )
                 self._drafts[draft_key] = draft_config
                 summary_text = self._format_slot_display(
@@ -984,6 +1010,9 @@ class ConfigCommands:
             max_tr = current_config.max_trades
             dsl = current_config.dynamic_stop_loss_enabled
             dtp = current_config.dynamic_take_profit_enabled
+            tp_sl_mode = current_config.tp_sl_mode
+            be_enabled = current_config.break_even_enabled
+            trail_enabled = current_config.trailing_stop_enabled
             sl_tf = current_config.stop_loss_monitor_timeframe
             tp_tf = current_config.take_profit_monitor_timeframe
 
@@ -1013,6 +1042,19 @@ class ConfigCommands:
                 sl_tf = None if val == "none" else val.lower()
             elif field == "tp_tf":
                 tp_tf = None if val == "none" else val.lower()
+            elif field == "tp_sl_mode":
+                chosen_mode = val.strip().upper()
+                tp_sl_mode = chosen_mode
+                if chosen_mode == "FIXED":
+                    be_enabled = False
+                    trail_enabled = False
+                    dsl = False
+                    dtp = False
+                elif chosen_mode == "DYNAMIC":
+                    be_enabled = True
+                    trail_enabled = True
+                    dsl = True
+                    dtp = False  # D1 : Dynamic TP désactivé par défaut
 
             executed_count = await self._count_executed_trades_for_slot(slot)
 
@@ -1032,6 +1074,9 @@ class ConfigCommands:
                     dynamic_take_profit_enabled=dtp,
                     stop_loss_monitor_timeframe=sl_tf,
                     take_profit_monitor_timeframe=tp_tf,
+                    tp_sl_mode=tp_sl_mode,
+                    break_even_enabled=be_enabled,
+                    trailing_stop_enabled=trail_enabled,
                 )
                 self._drafts[draft_key] = draft_config
                 is_live = slot.trading_mode == TradingEnvironment.LIVE

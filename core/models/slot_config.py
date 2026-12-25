@@ -45,6 +45,10 @@ class SlotConfig:
     take_profit_monitor_timeframe: str | None = None
     timeframe_roles: TimeframeRoleConfig | None = None
 
+    tp_sl_mode: str = "DYNAMIC"
+    break_even_enabled: bool = DYNAMIC_STOP_LOSS_ENABLED
+    trailing_stop_enabled: bool = DYNAMIC_STOP_LOSS_ENABLED
+
     def __init__(
         self,
         asset_symbol: str,
@@ -62,7 +66,41 @@ class SlotConfig:
         stop_loss_monitor_timeframe: str | None = None,
         take_profit_monitor_timeframe: str | None = None,
         timeframe_roles: TimeframeRoleConfig | None = None,
+        tp_sl_mode: str | None = None,
+        break_even_enabled: bool | None = None,
+        trailing_stop_enabled: bool | None = None,
     ) -> None:
+        resolved_mode = (
+            str(tp_sl_mode).strip().upper()
+            if tp_sl_mode is not None
+            else ("DYNAMIC" if (dynamic_stop_loss_enabled or dynamic_take_profit_enabled) else "FIXED")
+        )
+        if resolved_mode not in ("FIXED", "DYNAMIC"):
+            raise ValueError(f"tp_sl_mode invalide : {tp_sl_mode!r} (attendu FIXED ou DYNAMIC).")
+
+        if resolved_mode == "FIXED":
+            if break_even_enabled is True or trailing_stop_enabled is True:
+                raise ValueError(
+                    "Configuration invalide : Break-Even et Trailing Stop doivent être désactivés en mode FIXED."
+                )
+            resolved_be = False
+            resolved_trail = False
+            if tp_sl_mode is not None and dynamic_take_profit_enabled:
+                raise ValueError(
+                    "Configuration invalide : Dynamic TP ne peut pas être activé en mode FIXED."
+                )
+            resolved_dyn_sl = False
+            resolved_dyn_tp = False
+        else:
+            resolved_be = bool(dynamic_stop_loss_enabled) if break_even_enabled is None else bool(break_even_enabled)
+            resolved_trail = bool(dynamic_stop_loss_enabled) if trailing_stop_enabled is None else bool(trailing_stop_enabled)
+            resolved_dyn_tp = bool(dynamic_take_profit_enabled)
+            if resolved_trail and not resolved_be:
+                raise ValueError(
+                    "Configuration invalide : le Trailing Stop exige l'activation du Break-Even."
+                )
+            resolved_dyn_sl = resolved_be or resolved_trail
+
         object.__setattr__(self, "asset_symbol", asset_symbol)
         object.__setattr__(self, "strategy", strategy)
         object.__setattr__(self, "execution_mode", execution_mode)
@@ -72,8 +110,11 @@ class SlotConfig:
         object.__setattr__(self, "leverage_max", leverage_max)
         object.__setattr__(self, "max_positions", max_positions)
         object.__setattr__(self, "max_trades", max_trades)
-        object.__setattr__(self, "dynamic_stop_loss_enabled", dynamic_stop_loss_enabled)
-        object.__setattr__(self, "dynamic_take_profit_enabled", dynamic_take_profit_enabled)
+        object.__setattr__(self, "tp_sl_mode", resolved_mode)
+        object.__setattr__(self, "break_even_enabled", resolved_be)
+        object.__setattr__(self, "trailing_stop_enabled", resolved_trail)
+        object.__setattr__(self, "dynamic_stop_loss_enabled", resolved_dyn_sl)
+        object.__setattr__(self, "dynamic_take_profit_enabled", resolved_dyn_tp)
         object.__setattr__(self, "stop_loss_monitor_timeframe", stop_loss_monitor_timeframe)
         object.__setattr__(self, "take_profit_monitor_timeframe", take_profit_monitor_timeframe)
 
@@ -200,7 +241,29 @@ class SlotConfig:
 
         object.__setattr__(self, name, value)
 
+    def to_tp_sl_policy_snapshot(self):
+        """Construit un `TpSlPolicySnapshot` validé depuis la configuration du slot."""
+        from risk_management.tp_sl_policy import TpSlPolicySnapshot
+
+        if self.tp_sl_mode == "FIXED":
+            return TpSlPolicySnapshot.fixed()
+        return TpSlPolicySnapshot.dynamic(
+            enable_break_even=bool(self.break_even_enabled),
+            enable_trailing_stop=bool(self.trailing_stop_enabled),
+            enable_dynamic_tp=bool(self.dynamic_take_profit_enabled),
+        )
+
     def _enforce_tp_sl_invariant(self) -> None:
+        if self.tp_sl_mode == "FIXED":
+            object.__setattr__(self, "break_even_enabled", False)
+            object.__setattr__(self, "trailing_stop_enabled", False)
+            object.__setattr__(self, "dynamic_stop_loss_enabled", False)
+            object.__setattr__(self, "dynamic_take_profit_enabled", False)
+            return
+        if self.trailing_stop_enabled and not self.break_even_enabled:
+            raise ValueError(
+                "Configuration invalide : le Trailing Stop exige l'activation du Break-Even."
+            )
         if (
             self.dynamic_take_profit_enabled
             and not self.dynamic_stop_loss_enabled

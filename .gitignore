@@ -37,6 +37,14 @@ htmlcov/
 Thumbs.db
 
 # =========================
+# SQLITE / RUNTIME DATA
+# =========================
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# =========================
 # LOGS / TEMPORARY
 # =========================
 *.log

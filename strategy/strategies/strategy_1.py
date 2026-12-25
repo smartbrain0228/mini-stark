@@ -92,11 +92,11 @@ async def evaluate(
     futures_highs = list(alignment.futures_highs)
     futures_lows = list(alignment.futures_lows)
 
-    # Validation Spot / Futures
-    if spot_bias != futures_bias:
+    # Validation Spot / Futures (refuse divergences ET NEUTRAL/NEUTRAL)
+    if not alignment.is_aligned:
         return _signal(
             status=SignalStatus.NO_BIAS,
-            reason=f"[{symbol}] Spot et Futures ne sont pas alignés.",
+            reason=f"[{symbol}] Spot et Futures ne sont pas alignés ou sont neutres.",
             spot_bias=spot_bias,
             futures_bias=futures_bias,
         )
@@ -187,6 +187,45 @@ async def evaluate(
             sweep=sweep,
             mss=mss,
         )
+
+    # Validation fraîcheur & non-mitigation/invalidation du FVG
+    last_idx = len(entry_series) - 1
+    if last_idx - fvg.end_index > 20:
+        return _signal(
+            status=SignalStatus.WAITING_FVG,
+            reason=f"[{symbol}] Fair Value Gap expiré (> 20 bougies).",
+            spot_bias=spot_bias,
+            futures_bias=futures_bias,
+            premium_discount=zone,
+            sweep=sweep,
+            mss=mss,
+        )
+
+    for candle in entry_series[fvg.end_index + 1 :]:
+        if futures_bias == Bias.BULLISH and (
+            candle.close < fvg.lower_price or candle.low <= fvg.midpoint
+        ):
+            return _signal(
+                status=SignalStatus.WAITING_FVG,
+                reason=f"[{symbol}] Fair Value Gap haussier déjà mitigé ou invalidé.",
+                spot_bias=spot_bias,
+                futures_bias=futures_bias,
+                premium_discount=zone,
+                sweep=sweep,
+                mss=mss,
+            )
+        if futures_bias == Bias.BEARISH and (
+            candle.close > fvg.upper_price or candle.high >= fvg.midpoint
+        ):
+            return _signal(
+                status=SignalStatus.WAITING_FVG,
+                reason=f"[{symbol}] Fair Value Gap baissier déjà mitigé ou invalidé.",
+                spot_bias=spot_bias,
+                futures_bias=futures_bias,
+                premium_discount=zone,
+                sweep=sweep,
+                mss=mss,
+            )
 
     # ===========================
     # Trade Plan

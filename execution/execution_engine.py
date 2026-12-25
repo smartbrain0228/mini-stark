@@ -22,11 +22,13 @@ from execution.exchange_interface import (
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
 from execution.trade_manager import TradeManager
+from risk_management.tp_sl_policy import TpSlPolicySnapshot
 from storage.trades import TradeRepository
 from strategy.models import (
     Signal,
     SignalStatus,
     Trade,
+    TradeSide,
     TradeStatus,
 )
 
@@ -125,6 +127,8 @@ class ExecutionEngine:
         self._execution_exchange = str(execution_exchange).strip().upper() or "OKX"
 
         self._okx_pending: dict[str, dict[str, Any]] = {}
+        self._emergency_closing: set[str] = set()
+        self._unprotected_positions: set[str] = set()
         self._execution_lock = asyncio.Lock()
         self._orchestrator: Any | None = None
 
@@ -359,6 +363,23 @@ class ExecutionEngine:
             avg_fill_price=submission.average_fill_price,
             ord_id=submission.ord_id,
         )
+        protected, confirmed_sl, confirmed_tp = await self._ensure_exchange_protection(
+            adapter=adapter,
+            slot=slot,
+            symbol=symbol,
+            inst_id=submission.inst_id,
+            side=trade.side,
+            expected_sl=submission.normalized_stop_loss,
+            expected_tp=submission.normalized_take_profit,
+            quantity=submission.executed_base_quantity,
+            client_trade_uid=client_trade_uid,
+        )
+        if not protected:
+            return False
+        if confirmed_sl is not None:
+            trade.stop_loss = confirmed_sl
+        if confirmed_tp is not None:
+            trade.take_profit = confirmed_tp
         self._positions.add(position=trade)
         await self._trade_repository.create(trade=trade)
         if self._orchestrator is not None and hasattr(self._orchestrator, "on_trade_opened"):
@@ -400,6 +421,20 @@ class ExecutionEngine:
         except Exception:
             pass
 
+        if hasattr(slot_config, "to_tp_sl_policy_snapshot"):
+            policy_snapshot = slot_config.to_tp_sl_policy_snapshot()
+        else:
+            enable_dyn_sl = bool(getattr(slot_config, "dynamic_stop_loss_enabled", False))
+            enable_dyn_tp = bool(getattr(slot_config, "dynamic_take_profit_enabled", False))
+            if not enable_dyn_sl and not enable_dyn_tp:
+                policy_snapshot = TpSlPolicySnapshot.fixed()
+            else:
+                policy_snapshot = TpSlPolicySnapshot.dynamic(
+                    enable_break_even=enable_dyn_sl,
+                    enable_trailing_stop=enable_dyn_sl,
+                    enable_dynamic_tp=enable_dyn_tp,
+                )
+
         return Trade(
             slot=pending["slot"],
             symbol=slot_config.asset_symbol,
@@ -418,6 +453,8 @@ class ExecutionEngine:
             client_trade_uid=pending["client_trade_uid"],
             exchange_order_id=ord_id or sub.ord_id or None,
             entry_fee=entry_fee,
+            initial_take_profit=sub.normalized_take_profit,
+            tp_sl_policy_json=policy_snapshot.to_json(),
             created_at=datetime.now(timezone.utc),
         )
 
@@ -458,6 +495,7 @@ class ExecutionEngine:
                 results[cl_ord_id] = state
 
                 if state == "FILLED":
+                    sub: ExchangeOrderSubmissionResult = pending["submission"]
                     trade = await self._materialize_filled_okx_trade(
                         adapter=self._adapter,
                         pending=pending,
@@ -465,7 +503,22 @@ class ExecutionEngine:
                         avg_fill_price=outcome.average_fill_price,
                         ord_id=outcome.ord_id or ord_id,
                     )
-                    if not self._positions.exists(slot=trade.slot, symbol=trade.symbol):
+                    protected, confirmed_sl, confirmed_tp = await self._ensure_exchange_protection(
+                        adapter=self._adapter,
+                        slot=trade.slot,
+                        symbol=trade.symbol,
+                        inst_id=inst_id,
+                        side=trade.side,
+                        expected_sl=sub.normalized_stop_loss,
+                        expected_tp=sub.normalized_take_profit,
+                        quantity=outcome.executed_base_quantity,
+                        client_trade_uid=pending["client_trade_uid"],
+                    )
+                    if protected and not self._positions.exists(slot=trade.slot, symbol=trade.symbol):
+                        if confirmed_sl is not None:
+                            trade.stop_loss = confirmed_sl
+                        if confirmed_tp is not None:
+                            trade.take_profit = confirmed_tp
                         self._positions.add(position=trade)
                         await self._trade_repository.create(trade=trade)
                         if self._orchestrator is not None and hasattr(self._orchestrator, "on_trade_opened"):
@@ -477,6 +530,216 @@ class ExecutionEngine:
                 elif state in {"REJECTED", "CANCELED", "EXPIRED", "INCONSISTENT"}:
                     self._okx_pending.pop(cl_ord_id, None)
         return results
+
+    async def _inspect_exchange_protection(
+        self,
+        *,
+        adapter: ExchangeExecutionInterface,
+        inst_id: str,
+        side: TradeSide,
+    ) -> tuple[Decimal | None, Decimal | None]:
+        """Lit les ordres conditionnels réellement actifs sur OKX pour la position."""
+        expected_exit_side = "sell" if side == TradeSide.BUY else "buy"
+        algos = await adapter.get_pending_conditional_orders(symbol=inst_id)
+        confirmed_sl: Decimal | None = None
+        confirmed_tp: Decimal | None = None
+        target_upper = inst_id.upper()
+        for alg in algos:
+            if alg.inst_id.upper() != target_upper:
+                continue
+            if alg.side and alg.side.lower() != expected_exit_side:
+                continue
+            if alg.sl_trigger_px is not None:
+                confirmed_sl = Decimal(str(alg.sl_trigger_px))
+            if alg.tp_trigger_px is not None:
+                confirmed_tp = Decimal(str(alg.tp_trigger_px))
+        return confirmed_sl, confirmed_tp
+
+    async def _notify_protection_incident(
+        self,
+        *,
+        slot: Slot,
+        symbol: str,
+        side: TradeSide,
+        action_type: str,
+        requested: Decimal | None,
+        error: str,
+    ) -> None:
+        if self._orchestrator is not None and hasattr(self._orchestrator, "on_exchange_error"):
+            side_str = side.value if hasattr(side, "value") else str(side)
+            try:
+                await self._orchestrator.on_exchange_error(
+                    slot=slot,
+                    symbol=symbol,
+                    side=side_str,
+                    action_type=action_type,
+                    requested=(float(requested) if requested is not None else None),
+                    current=None,
+                    error=error,
+                )
+            except Exception:
+                pass
+
+    async def _ensure_exchange_protection(
+        self,
+        *,
+        adapter: ExchangeExecutionInterface,
+        slot: Slot,
+        symbol: str,
+        inst_id: str,
+        side: TradeSide,
+        expected_sl: Decimal,
+        expected_tp: Decimal,
+        quantity: Decimal,
+        client_trade_uid: str,
+    ) -> tuple[bool, Decimal | None, Decimal | None]:
+        """
+        Garantit qu'une position OKX Demo nouvellement FILLED possède réellement un
+        Stop Loss ET un Take Profit actifs côté exchange :
+        1. Vérifie les ordres conditionnels sur OKX.
+        2. Si SL ou TP manque : UNE seule tentative de réinstallation ciblée.
+        3. Revérifie obligatoirement sur OKX après la tentative.
+        4. Si toujours incomplet : alerte explicite + fermeture d'urgence (sans double clôture).
+        """
+        side_str = side.value if hasattr(side, "value") else str(side)
+        pos_key = f"{slot.slot_id}:{inst_id.upper()}:{side_str.upper()}"
+
+        confirmed_sl: Decimal | None = None
+        confirmed_tp: Decimal | None = None
+        try:
+            confirmed_sl, confirmed_tp = await self._inspect_exchange_protection(
+                adapter=adapter,
+                inst_id=inst_id,
+                side=side,
+            )
+        except Exception as exc:
+            logger.error(
+                "[%s][%s] Impossible de vérifier les protections initiales OKX : %s",
+                slot.slot_id,
+                inst_id,
+                exc,
+            )
+
+        if confirmed_sl is not None and confirmed_tp is not None:
+            return True, confirmed_sl, confirmed_tp
+
+        missing_sl = expected_sl if confirmed_sl is None else None
+        missing_tp = expected_tp if confirmed_tp is None else None
+        logger.warning(
+            "[%s][%s] Protection initiale OKX incomplète (SL=%s, TP=%s) — tentative unique de secours.",
+            slot.slot_id,
+            inst_id,
+            confirmed_sl is not None,
+            confirmed_tp is not None,
+        )
+
+        reinstall_succeeded = False
+        reinstall_error = ""
+        try:
+            outcome = await adapter.modify_sl_tp(
+                symbol=inst_id,
+                stop_loss=missing_sl,
+                take_profit=missing_tp,
+                side=side,
+            )
+            reinstall_succeeded = bool(outcome.succeeded)
+            if not reinstall_succeeded:
+                reinstall_error = f"s_code={outcome.s_code}: {outcome.error_message or outcome.s_msg}"
+        except Exception as exc:
+            reinstall_error = str(exc)
+
+        if reinstall_succeeded:
+            try:
+                confirmed_sl, confirmed_tp = await self._inspect_exchange_protection(
+                    adapter=adapter,
+                    inst_id=inst_id,
+                    side=side,
+                )
+            except Exception as exc:
+                reinstall_error = f"Échec revérification post-secours : {exc}"
+                confirmed_sl = None
+                confirmed_tp = None
+
+        if confirmed_sl is not None and confirmed_tp is not None:
+            logger.info(
+                "[%s][%s] Protection OKX restaurée et confirmée (SL=%s, TP=%s).",
+                slot.slot_id,
+                inst_id,
+                confirmed_sl,
+                confirmed_tp,
+            )
+            return True, confirmed_sl, confirmed_tp
+
+        # Protection toujours non confirmée -> alerte + fermeture d'urgence (anti-double-clôture)
+        reason = (
+            reinstall_error
+            or f"Protections toujours absentes après secours (SL={confirmed_sl is not None}, TP={confirmed_tp is not None})."
+        )
+        logger.critical(
+            "[%s][%s] POSITION NON PROTÉGÉE : %s — déclenchement fermeture d'urgence.",
+            slot.slot_id,
+            inst_id,
+            reason,
+        )
+        await self._notify_protection_incident(
+            slot=slot,
+            symbol=symbol,
+            side=side,
+            action_type="Unprotected Position — Emergency Close",
+            requested=expected_sl,
+            error=reason,
+        )
+
+        if pos_key in self._emergency_closing:
+            return False, None, None
+        self._emergency_closing.add(pos_key)
+        try:
+            close_res = await adapter.close_position(
+                slot_id=slot.slot_id,
+                symbol=inst_id,
+                position_side=side,
+                base_quantity=quantity,
+                client_trade_uid=client_trade_uid,
+                cancel_pending_algos=True,
+            )
+            if close_res.succeeded:
+                logger.critical(
+                    "[%s][%s] Fermeture d'urgence OKX confirmée (state=%s).",
+                    slot.slot_id,
+                    inst_id,
+                    close_res.lifecycle_state,
+                )
+                return False, None, None
+
+            self._unprotected_positions.add(pos_key)
+            await self._notify_protection_incident(
+                slot=slot,
+                symbol=symbol,
+                side=side,
+                action_type="CRITICAL Emergency Close Failed",
+                requested=expected_sl,
+                error=f"Échec fermeture d'urgence OKX : s_code={close_res.s_code} {close_res.error_message or close_res.s_msg}",
+            )
+            return False, None, None
+        except Exception as exc:
+            self._unprotected_positions.add(pos_key)
+            logger.critical(
+                "[%s][%s] EXCEPTION CRITIQUE lors de la fermeture d'urgence OKX : %s",
+                slot.slot_id,
+                inst_id,
+                exc,
+            )
+            await self._notify_protection_incident(
+                slot=slot,
+                symbol=symbol,
+                side=side,
+                action_type="CRITICAL Emergency Close Failed",
+                requested=expected_sl,
+                error=f"Exception fermeture d'urgence OKX : {exc}",
+            )
+            return False, None, None
+        finally:
+            self._emergency_closing.discard(pos_key)
 
     async def manage_positions(
         self,

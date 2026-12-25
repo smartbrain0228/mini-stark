@@ -84,7 +84,7 @@ class SqlitePaperRepository:
     Maintient un miroir en mémoire synchronisé transactionnellement avec SQLite.
     """
 
-    SCHEMA_VERSION = "3"
+    SCHEMA_VERSION = "4"
 
     def __init__(
         self,
@@ -186,7 +186,8 @@ class SqlitePaperRepository:
                 filled_at TEXT NULL,
                 cancelled_at TEXT NULL,
                 expires_at TEXT NULL,
-                last_processed_candle_time INTEGER NULL
+                last_processed_candle_time INTEGER NULL,
+                tp_sl_policy_json TEXT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_paper_orders_status_symbol
                 ON paper_orders (status, symbol);
@@ -222,7 +223,11 @@ class SqlitePaperRepository:
                 gross_pnl TEXT NULL,
                 realized_pnl TEXT NULL,
                 status TEXT NOT NULL,
-                last_processed_candle_time INTEGER NULL
+                last_processed_candle_time INTEGER NULL,
+                initial_take_profit TEXT NULL,
+                is_be_reached INTEGER NOT NULL DEFAULT 0,
+                last_swing_sl TEXT NULL,
+                tp_sl_policy_json TEXT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_paper_positions_status_symbol
                 ON paper_positions (status, symbol);
@@ -283,6 +288,20 @@ class SqlitePaperRepository:
         needs_synced_flag = "synced_to_supabase" not in cols
         needs_synced_at = "synced_at" not in cols
 
+        order_cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(paper_orders);").fetchall()
+        }
+        pos_cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(paper_positions);").fetchall()
+        }
+        needs_order_policy = "tp_sl_policy_json" not in order_cols
+        needs_pos_initial_tp = "initial_take_profit" not in pos_cols
+        needs_pos_be = "is_be_reached" not in pos_cols
+        needs_pos_last_swing = "last_swing_sl" not in pos_cols
+        needs_pos_policy = "tp_sl_policy_json" not in pos_cols
+
         try:
             conn.execute("BEGIN")
             if needs_leverage:
@@ -310,6 +329,26 @@ class SqlitePaperRepository:
             if needs_synced_at:
                 conn.execute(
                     "ALTER TABLE paper_trade_journal ADD COLUMN synced_at TEXT NULL;"
+                )
+            if needs_order_policy:
+                conn.execute(
+                    "ALTER TABLE paper_orders ADD COLUMN tp_sl_policy_json TEXT NULL;"
+                )
+            if needs_pos_initial_tp:
+                conn.execute(
+                    "ALTER TABLE paper_positions ADD COLUMN initial_take_profit TEXT NULL;"
+                )
+            if needs_pos_be:
+                conn.execute(
+                    "ALTER TABLE paper_positions ADD COLUMN is_be_reached INTEGER NOT NULL DEFAULT 0;"
+                )
+            if needs_pos_last_swing:
+                conn.execute(
+                    "ALTER TABLE paper_positions ADD COLUMN last_swing_sl TEXT NULL;"
+                )
+            if needs_pos_policy:
+                conn.execute(
+                    "ALTER TABLE paper_positions ADD COLUMN tp_sl_policy_json TEXT NULL;"
                 )
             conn.execute(
                 """
@@ -415,6 +454,9 @@ class SqlitePaperRepository:
                 cancelled_at=_iso_to_dt(row["cancelled_at"]),
                 expires_at=_iso_to_dt(row["expires_at"]),
                 last_processed_candle_time=row["last_processed_candle_time"],
+                tp_sl_policy_json=(
+                    row["tp_sl_policy_json"] if "tp_sl_policy_json" in row.keys() else None
+                ),
             )
             loaded_orders[order.id] = order
             loaded_orders_by_key[order.idempotency_key] = order.id
@@ -452,6 +494,26 @@ class SqlitePaperRepository:
                 realized_pnl=_str_to_dec(row["realized_pnl"]),
                 status=VirtualPositionStatus(str(row["status"])),
                 last_processed_candle_time=row["last_processed_candle_time"],
+                initial_take_profit=(
+                    _str_to_dec(row["initial_take_profit"])
+                    if "initial_take_profit" in row.keys()
+                    else None
+                ),
+                is_be_reached=(
+                    bool(row["is_be_reached"])
+                    if "is_be_reached" in row.keys()
+                    else False
+                ),
+                last_swing_sl=(
+                    _str_to_dec(row["last_swing_sl"])
+                    if "last_swing_sl" in row.keys()
+                    else None
+                ),
+                tp_sl_policy_json=(
+                    row["tp_sl_policy_json"]
+                    if "tp_sl_policy_json" in row.keys()
+                    else None
+                ),
             )
             loaded_positions[pos.id] = pos
 
@@ -639,8 +701,9 @@ class SqlitePaperRepository:
                     quantity, leverage, reserved_margin, source_candle_time,
                     stop_loss, take_profit, strategy, exchange, market_type,
                     risk_reward, signal_id, order_type, filled_price, status,
-                    created_at, filled_at, cancelled_at, expires_at, last_processed_candle_time
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, filled_at, cancelled_at, expires_at, last_processed_candle_time,
+                    tp_sl_policy_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     order.id,
@@ -668,6 +731,7 @@ class SqlitePaperRepository:
                     _dt_to_iso(order.cancelled_at),
                     _dt_to_iso(order.expires_at),
                     order.last_processed_candle_time,
+                    order.tp_sl_policy_json,
                 ),
             )
             conn.commit()
@@ -723,8 +787,9 @@ class SqlitePaperRepository:
                     quantity, leverage, margin, initial_stop_loss, stop_loss, take_profit,
                     entry_fee, exit_fee, fees, opening_candle_time, strategy, exchange,
                     market_type, risk_reward, opened_at, closed_at, exit_price,
-                    exit_reason, gross_pnl, realized_pnl, status, last_processed_candle_time
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    exit_reason, gross_pnl, realized_pnl, status, last_processed_candle_time,
+                    initial_take_profit, is_be_reached, last_swing_sl, tp_sl_policy_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     position.id,
@@ -756,6 +821,14 @@ class SqlitePaperRepository:
                     _dec_to_str(position.realized_pnl),
                     position.status.value,
                     position.last_processed_candle_time,
+                    _dec_to_str(
+                        position.initial_take_profit
+                        if position.initial_take_profit is not None
+                        else position.take_profit
+                    ),
+                    1 if position.is_be_reached else 0,
+                    _dec_to_str(position.last_swing_sl),
+                    position.tp_sl_policy_json,
                 ),
             )
             conn.execute(
@@ -811,6 +884,7 @@ class SqlitePaperRepository:
                 UPDATE paper_positions
                 SET status = ?, closed_at = ?, exit_price = ?, exit_reason = ?,
                     gross_pnl = ?, realized_pnl = ?, exit_fee = ?, fees = ?,
+                    stop_loss = ?, take_profit = ?, is_be_reached = ?, last_swing_sl = ?,
                     last_processed_candle_time = ?
                 WHERE id = ?
                 """,
@@ -823,6 +897,10 @@ class SqlitePaperRepository:
                     str(net_pnl),
                     str(position.exit_fee),
                     str(position.fees),
+                    str(position.stop_loss),
+                    str(position.take_profit),
+                    1 if position.is_be_reached else 0,
+                    _dec_to_str(position.last_swing_sl),
                     position.last_processed_candle_time,
                     position.id,
                 ),
@@ -922,10 +1000,18 @@ class SqlitePaperRepository:
                 conn.execute(
                     """
                     UPDATE paper_positions
-                    SET last_processed_candle_time = ?
+                    SET stop_loss = ?, take_profit = ?, is_be_reached = ?,
+                        last_swing_sl = ?, last_processed_candle_time = ?
                     WHERE id = ?
                     """,
-                    (pos.last_processed_candle_time, pos.id),
+                    (
+                        str(pos.stop_loss),
+                        str(pos.take_profit),
+                        1 if pos.is_be_reached else 0,
+                        _dec_to_str(pos.last_swing_sl),
+                        pos.last_processed_candle_time,
+                        pos.id,
+                    ),
                 )
             conn.commit()
 

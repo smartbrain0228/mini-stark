@@ -53,7 +53,7 @@ _T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
 
-TRADING_STATE_SCHEMA_VERSION = "1"
+TRADING_STATE_SCHEMA_VERSION = "2"
 
 _DECIMAL_FIELDS: tuple[str, ...] = (
     "entry_price",
@@ -171,6 +171,8 @@ def ensure_trading_state_schema(conn: sqlite3.Connection) -> None:
                 initial_stop_loss TEXT NULL,
                 stop_loss TEXT NOT NULL,
                 take_profit TEXT NOT NULL,
+                initial_take_profit TEXT NULL,
+                tp_sl_policy_json TEXT NULL,
                 exit_price TEXT NULL,
                 pnl TEXT NULL,
                 gross_pnl TEXT NULL,
@@ -250,9 +252,19 @@ def ensure_trading_state_schema(conn: sqlite3.Connection) -> None:
                 ON signals (status, created_at DESC);
             """
         )
+        # Migration additive idempotente v1 -> v2 : snapshot TP/SL figé par position.
+        trade_cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(trades);").fetchall()
+        }
+        if "initial_take_profit" not in trade_cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN initial_take_profit TEXT NULL;")
+        if "tp_sl_policy_json" not in trade_cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN tp_sl_policy_json TEXT NULL;")
+
         conn.execute(
             """
-            INSERT OR IGNORE INTO trading_state_meta (key, value, updated_at)
+            INSERT OR REPLACE INTO trading_state_meta (key, value, updated_at)
             VALUES (?, ?, ?)
             """,
             ("schema_version", TRADING_STATE_SCHEMA_VERSION, _utc_now().isoformat()),
@@ -508,6 +520,11 @@ class TradeRepository:
             "is_be_reached": be_flag,
             "Trailing_activated": trailing_flag,
             "last_swing_sl": _dec_to_text(trade.last_swing_sl, field_name="last_swing_sl"),
+            "initial_take_profit": _dec_to_text(
+                getattr(trade, "initial_take_profit", None),
+                field_name="initial_take_profit",
+            ),
+            "tp_sl_policy_json": getattr(trade, "tp_sl_policy_json", None),
             "exit_reason": trade.exit_reason,
             "pnl_source": trade.pnl_source,
             "exchange_order_id": trade.exchange_order_id,
@@ -623,6 +640,16 @@ class TradeRepository:
             exchange_position_id=row["exchange_position_id"],
             is_be_reached=bool(int(row["is_be_reached"])),
             last_swing_sl=_text_to_dec(row["last_swing_sl"]),
+            initial_take_profit=(
+                _text_to_dec(row["initial_take_profit"])
+                if "initial_take_profit" in row.keys()
+                else None
+            ),
+            tp_sl_policy_json=(
+                row["tp_sl_policy_json"]
+                if "tp_sl_policy_json" in row.keys()
+                else None
+            ),
             analysis_time=analysis_td,
             execution_time=execution_td,
             created_at=_iso_to_dt(row["created_at"]),
@@ -650,6 +677,7 @@ class TradeRepository:
                     exit_price, pnl, gross_pnl, net_pnl, pnl_percent, roe_percent,
                     reward_risk_ratio, entry_fee, exit_fee, fees, slippage,
                     is_be_reached, Trailing_activated, last_swing_sl,
+                    initial_take_profit, tp_sl_policy_json,
                     exit_reason, pnl_source,
                     exchange_order_id, exchange_close_order_id, exchange_position_id,
                     analysis_time_sec, execution_time_sec,
@@ -662,6 +690,7 @@ class TradeRepository:
                     :exit_price, :pnl, :gross_pnl, :net_pnl, :pnl_percent, :roe_percent,
                     :reward_risk_ratio, :entry_fee, :exit_fee, :fees, :slippage,
                     :is_be_reached, :Trailing_activated, :last_swing_sl,
+                    :initial_take_profit, :tp_sl_policy_json,
                     :exit_reason, :pnl_source,
                     :exchange_order_id, :exchange_close_order_id, :exchange_position_id,
                     :analysis_time_sec, :execution_time_sec,
@@ -681,7 +710,7 @@ class TradeRepository:
         conn.execute("BEGIN IMMEDIATE")
         try:
             existing = conn.execute(
-                "SELECT client_trade_uid, created_at FROM trades WHERE id = ?",
+                "SELECT client_trade_uid, created_at, initial_take_profit, tp_sl_policy_json FROM trades WHERE id = ?",
                 (trade_id,),
             ).fetchone()
             if existing is None:
@@ -707,6 +736,11 @@ class TradeRepository:
                 created_at_dt=resolved_created,
                 updated_at_dt=now_dt,
             )
+            # Immuabilité stricte : un snapshot/TP initial déjà persisté ne peut jamais être remplacé.
+            if existing["initial_take_profit"] is not None:
+                params["initial_take_profit"] = existing["initial_take_profit"]
+            if existing["tp_sl_policy_json"] is not None:
+                params["tp_sl_policy_json"] = existing["tp_sl_policy_json"]
             cur = conn.execute(
                 """
                 UPDATE trades SET
@@ -742,6 +776,8 @@ class TradeRepository:
                     is_be_reached = :is_be_reached,
                     Trailing_activated = :Trailing_activated,
                     last_swing_sl = :last_swing_sl,
+                    initial_take_profit = :initial_take_profit,
+                    tp_sl_policy_json = :tp_sl_policy_json,
                     exit_reason = :exit_reason,
                     pnl_source = :pnl_source,
                     exchange_order_id = :exchange_order_id,

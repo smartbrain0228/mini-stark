@@ -69,6 +69,7 @@ class VirtualOrder:
     cancelled_at: datetime | None = None
     expires_at: datetime | None = None
     last_processed_candle_time: int | None = None
+    tp_sl_policy_json: str | None = None
 
 
 @dataclass(slots=True)
@@ -87,6 +88,10 @@ class VirtualPosition:
     take_profit: Decimal
     entry_fee: Decimal
     opening_candle_time: int
+    initial_take_profit: Decimal | None = None
+    is_be_reached: bool = False
+    last_swing_sl: Decimal | None = None
+    tp_sl_policy_json: str | None = None
     strategy: str = ""
     exchange: str = "PAPER"
     market_type: str = "FUTURES"

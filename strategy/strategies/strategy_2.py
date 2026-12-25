@@ -53,22 +53,35 @@ def select_breaker_fvg(
     candles: list[Candle],
     mss: MssEvent,
     breaker: BreakerBlock,
+    structure_series: list[Candle] | None = None,
 ) -> FvgEvent | None:
     """
     Sélectionne le FVG associé au Breaker Block selon S2-SPEC-1.6.
 
-    Règles :
-    1. min_end = max(mss.candle_index, breaker.confirmation_index - 1)
-    2. max_end = breaker.confirmation_index + 2
-    3. Bornes inclusives : min_end <= end_index <= max_end
-    4. Filtrage géométrique strict du risque (Risk > 0)
-    5. Priorité : proximité temporelle (|end_index - confirmation_index|), puis plus petit start_index.
+    Si `structure_series` est distincte de `candles` (entry_series), aligne
+    les bornes temporelles `mss.candle_time` et `breaker.confirmation_time`
+    sur les indices correspondants de `candles` pour éviter tout décalage d'index.
     """
     if breaker.status != BreakerBlockStatus.ACTIVE:
         return None
 
-    min_end = max(mss.candle_index, breaker.confirmation_index - 1)
-    max_end = breaker.confirmation_index + 2
+    if structure_series is not None and structure_series is not candles:
+        mss_time = mss.candle_time
+        conf_time = breaker.confirmation_time
+        mss_idx = next(
+            (i for i, c in enumerate(candles) if c.time >= mss_time),
+            len(candles),
+        )
+        conf_idx = next(
+            (i for i, c in enumerate(candles) if c.time >= conf_time),
+            len(candles),
+        )
+    else:
+        mss_idx = mss.candle_index
+        conf_idx = breaker.confirmation_index
+
+    min_end = max(mss_idx, conf_idx - 1)
+    max_end = conf_idx + 2
 
     if min_end > max_end:
         return None
@@ -257,6 +270,7 @@ async def evaluate(
         candles=entry_series,
         mss=mss,
         breaker=breaker,
+        structure_series=structure_series,
     )
 
     if fvg is None:
@@ -292,9 +306,10 @@ async def evaluate(
             fvg=fvg,
         )
 
-    # Scan du retest post-armement
+    # Scan du retest post-armement (causal : READY uniquement sur la dernière bougie clôturée)
+    last_idx = len(entry_series) - 1
     retest_found = False
-    retest_candle_idx = None
+    retest_candle_idx: int | None = None
 
     for idx in range(eligible_idx, len(entry_series)):
         # Vérification expiration (> 20 bougies après l'armement)
@@ -333,20 +348,31 @@ async def evaluate(
                 fvg=fvg,
             )
 
-        # Détection du retest du midpoint
-        if breaker.direction == Bias.BEARISH and c.high >= fvg.midpoint:
-            retest_found = True
-            retest_candle_idx = idx
-            break
-        elif breaker.direction == Bias.BULLISH and c.low <= fvg.midpoint:
-            retest_found = True
-            retest_candle_idx = idx
-            break
+        # Détection du premier retest du midpoint
+        if not retest_found:
+            if breaker.direction == Bias.BEARISH and c.high >= fvg.midpoint:
+                retest_found = True
+                retest_candle_idx = idx
+            elif breaker.direction == Bias.BULLISH and c.low <= fvg.midpoint:
+                retest_found = True
+                retest_candle_idx = idx
 
     if not retest_found:
         return _signal(
             status=SignalStatus.WAITING_FVG,
             reason=f"[{symbol}] Setup armé, en attente du retest du midpoint ({fvg.midpoint}).",
+            spot_bias=spot_bias,
+            futures_bias=futures_bias,
+            sweep=sweep,
+            mss=mss,
+            fvg=fvg,
+        )
+
+    # Interdit de réémettre READY à partir d'un retest historique déjà consommé
+    if retest_candle_idx != last_idx:
+        return _signal(
+            status=SignalStatus.NO_BIAS,
+            reason=f"[{symbol}] Retest historique déjà consommé à la bougie {retest_candle_idx} (bougie actuelle {last_idx}).",
             spot_bias=spot_bias,
             futures_bias=futures_bias,
             sweep=sweep,

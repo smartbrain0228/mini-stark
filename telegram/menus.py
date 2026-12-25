@@ -194,7 +194,11 @@ class TelegramMenus:
                 InlineKeyboardButton("⚡ Levier Max", callback_data=f"cfg_edit:{slot_id}:leverage"),
             ],
             [
-                InlineKeyboardButton("🛡️ Toggle Dynamic SL", callback_data=f"cfg_toggle:{slot_id}:dsl"),
+                InlineKeyboardButton("🛡️ Mode TP/SL", callback_data=f"cfg_edit:{slot_id}:tp_sl_mode"),
+                InlineKeyboardButton("⚖️ Toggle Break-Even", callback_data=f"cfg_toggle:{slot_id}:be"),
+            ],
+            [
+                InlineKeyboardButton("📈 Toggle Trailing SL", callback_data=f"cfg_toggle:{slot_id}:trail"),
                 InlineKeyboardButton("🎯 Toggle Dynamic TP", callback_data=f"cfg_toggle:{slot_id}:dtp"),
             ],
             [
@@ -214,6 +218,19 @@ class TelegramMenus:
             ],
         ]
         return InlineKeyboardMarkup(keyboard)
+
+    @staticmethod
+    def tp_sl_mode_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix explicite du mode de gestion TP/SL (FIXED ou DYNAMIC)."""
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🔒 FIXED (SL/TP fixes)", callback_data=f"cfg_set:{slot_id}:tp_sl_mode:FIXED"),
+                InlineKeyboardButton("⚡ DYNAMIC (BE/Trail/DTP)", callback_data=f"cfg_set:{slot_id}:tp_sl_mode:DYNAMIC"),
+            ],
+            [
+                InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}"),
+            ],
+        ])
 
     @staticmethod
     def assets_choices_menu(slot_id: str) -> InlineKeyboardMarkup:

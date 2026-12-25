@@ -253,6 +253,10 @@ class Trade:
 
     last_swing_sl: Decimal | None = None
 
+    initial_take_profit: Decimal | None = None
+
+    tp_sl_policy_json: str | None = None
+
     # ==========================================================
     # Performance Metrics
     # ==========================================================

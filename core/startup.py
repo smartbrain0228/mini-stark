@@ -218,23 +218,111 @@ async def resync_open_positions(
 
         # Vérifier la présence des protections conditionnelles SL / TP sur OKX Demo
         prot_algos = _find_protective_algos_for_position(okx_algos, matched_pos)
-        has_sl_algo = any(a.sl_trigger_px is not None for a in prot_algos)
-        has_tp_algo = any(a.tp_trigger_px is not None for a in prot_algos)
+        confirmed_sl = next((a.sl_trigger_px for a in prot_algos if a.sl_trigger_px is not None), None)
+        confirmed_tp = next((a.tp_trigger_px for a in prot_algos if a.tp_trigger_px is not None), None)
+        has_sl_algo = confirmed_sl is not None
+        has_tp_algo = confirmed_tp is not None
         if not has_sl_algo or not has_tp_algo:
             logger.warning(
                 "[STARTUP][%s][%s] Protection conditionnelle OKX incomplète (SL=%s, TP=%s) — "
-                "surveillance bougie TradeManager active.",
+                "tentative unique de réinstallation.",
                 slot.slot_id,
                 symbol,
                 has_sl_algo,
                 has_tp_algo,
             )
+            missing_sl = trade.stop_loss if not has_sl_algo else None
+            missing_tp = trade.take_profit if not has_tp_algo else None
+            reinstall_ok = False
+            try:
+                outcome = await adapter.modify_sl_tp(
+                    symbol=matched_pos.inst_id,
+                    stop_loss=missing_sl,
+                    take_profit=missing_tp,
+                    side=trade.side,
+                )
+                reinstall_ok = bool(outcome.succeeded)
+            except Exception as exc:
+                logger.error(
+                    "[STARTUP][%s][%s] Échec de la réinstallation des protections OKX : %s",
+                    slot.slot_id,
+                    symbol,
+                    exc,
+                )
+            if reinstall_ok:
+                try:
+                    refreshed_algos = await adapter.get_pending_conditional_orders(
+                        symbol=matched_pos.inst_id
+                    )
+                    refreshed_prot = _find_protective_algos_for_position(refreshed_algos, matched_pos)
+                    confirmed_sl = next(
+                        (a.sl_trigger_px for a in refreshed_prot if a.sl_trigger_px is not None),
+                        confirmed_sl,
+                    )
+                    confirmed_tp = next(
+                        (a.tp_trigger_px for a in refreshed_prot if a.tp_trigger_px is not None),
+                        confirmed_tp,
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "[STARTUP][%s][%s] Échec revérification des protections OKX : %s",
+                        slot.slot_id,
+                        symbol,
+                        exc,
+                    )
+                    confirmed_sl = None if not has_sl_algo else confirmed_sl
+                    confirmed_tp = None if not has_tp_algo else confirmed_tp
+
+            if confirmed_sl is None or confirmed_tp is None:
+                logger.critical(
+                    "[STARTUP][%s][%s] POSITION NON PROTÉGÉE après tentative de secours — "
+                    "alerte critique et déclenchement fermeture d'urgence.",
+                    slot.slot_id,
+                    symbol,
+                )
+                if orchestrator is not None and hasattr(orchestrator, "on_exchange_error"):
+                    side_str = trade.side.value if hasattr(trade.side, "value") else str(trade.side)
+                    try:
+                        await orchestrator.on_exchange_error(
+                            slot=slot,
+                            symbol=symbol,
+                            side=side_str,
+                            action_type="CRITICAL Unprotected Position at Startup",
+                            requested=float(trade.stop_loss),
+                            current=None,
+                            error=f"Protection OKX incomplète (SL={confirmed_sl is not None}, TP={confirmed_tp is not None}).",
+                        )
+                    except Exception:
+                        pass
+                try:
+                    await adapter.close_position(
+                        slot_id=slot.slot_id,
+                        symbol=matched_pos.inst_id,
+                        position_side=trade.side,
+                        base_quantity=matched_pos.base_quantity,
+                        client_trade_uid=trade.client_trade_uid,
+                        cancel_pending_algos=True,
+                    )
+                except Exception as exc:
+                    logger.critical(
+                        "[STARTUP][%s][%s] Échec fermeture d'urgence au démarrage : %s",
+                        slot.slot_id,
+                        symbol,
+                        exc,
+                    )
+            else:
+                trade.stop_loss = confirmed_sl
+                trade.take_profit = confirmed_tp
+                logger.info(
+                    "[STARTUP][%s][%s] Protections SL/TP OKX Demo restaurées et vérifiées (SL=%s, TP=%s).",
+                    slot.slot_id,
+                    symbol,
+                    trade.stop_loss,
+                    trade.take_profit,
+                )
         else:
-            for alg in prot_algos:
-                if alg.sl_trigger_px is not None:
-                    trade.stop_loss = alg.sl_trigger_px
-                if alg.tp_trigger_px is not None:
-                    trade.take_profit = alg.tp_trigger_px
+            trade.stop_loss = confirmed_sl
+            trade.take_profit = confirmed_tp
             logger.info(
                 "[STARTUP][%s][%s] Protections SL/TP OKX Demo vérifiées (SL=%s, TP=%s).",
                 slot.slot_id,

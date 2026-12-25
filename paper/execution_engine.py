@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
 
 from market.candles import Candle
+from risk_management.tp_sl_policy import (
+    TpSlExitReason,
+    TpSlPolicyEvaluator,
+    TpSlPolicySnapshot,
+)
 from strategy.models import TradePlan, TradeSide
 
 from .fees import PAPER_ENTRY_FEE_RATE, PAPER_EXIT_FEE_RATE, fee
@@ -60,6 +66,7 @@ class PaperExecutionEngine:
         exchange: str = "PAPER",
         market_type: str = "FUTURES",
         risk_reward: Decimal | float | str | None = None,
+        tp_sl_policy: TpSlPolicySnapshot | None = None,
     ) -> VirtualOrder:
         """Crée un seul ordre pending pour un même setup, sans le connecter au worker."""
         if leverage <= 0:
@@ -67,6 +74,9 @@ class PaperExecutionEngine:
         qty = decimal(quantity)
         if qty <= 0:
             raise ValueError("quantity must be positive")
+        if tp_sl_policy is not None and not isinstance(tp_sl_policy, TpSlPolicySnapshot):
+            raise ValueError("tp_sl_policy must be a TpSlPolicySnapshot instance")
+        policy_json = tp_sl_policy.to_json() if tp_sl_policy is not None else None
         entry = decimal(trade_plan.entry_price)
         margin = entry * qty / Decimal(leverage)
         rr_val = (
@@ -81,7 +91,7 @@ class PaperExecutionEngine:
             source_candle_time=source_candle_time, stop_loss=decimal(trade_plan.stop_loss),
             take_profit=decimal(trade_plan.take_profit), strategy=strategy,
             exchange=str(exchange).upper(), market_type=str(market_type).upper(), risk_reward=rr_val,
-            signal_id=signal_id, expires_at=expires_at,
+            signal_id=signal_id, expires_at=expires_at, tp_sl_policy_json=policy_json,
         )
         async with self._lock:
             if hasattr(self._repository, "create_order_if_absent_async"):
@@ -96,13 +106,17 @@ class PaperExecutionEngine:
         *,
         symbol: str,
         slot_ids: set[str] | None = None,
+        history_candles: Sequence[Candle] | None = None,
     ) -> list[str]:
-        """Traite une candle fermée : fill d'abord, sorties ensuite sur positions antérieures."""
+        """Traite une candle fermée : fill d'abord, puis évaluation TP/SL partagée sur positions antérieures."""
         closed_slot_ids: list[str] = []
         async with self._lock:
             candle_time = candle.time
             touched_orders: list[VirtualOrder] = []
             touched_positions: list[VirtualPosition] = []
+            eval_candles = list(history_candles) if history_candles else [candle]
+            if not eval_candles or eval_candles[-1].time != candle_time:
+                eval_candles.append(candle)
 
             for order in self._repository.pending_orders(symbol.upper()):
                 if slot_ids is not None and order.slot_id not in slot_ids:
@@ -129,12 +143,43 @@ class PaperExecutionEngine:
                 if position.last_processed_candle_time is not None and candle_time <= position.last_processed_candle_time:
                     continue
                 position.last_processed_candle_time = candle_time
-                reason, exit_price = self._exit_for_candle(position, candle)
-                if reason is not None:
-                    closed = await self.close_position(position=position, exit_price=exit_price, reason=reason, _locked=True)
+
+                policy = TpSlPolicySnapshot.from_json(position.tp_sl_policy_json)
+                decision = TpSlPolicyEvaluator.evaluate(
+                    policy=policy,
+                    side=position.side,
+                    entry_price=position.entry_price,
+                    current_stop_loss=position.stop_loss,
+                    current_take_profit=position.take_profit,
+                    candles=eval_candles,
+                    initial_stop_loss=position.initial_stop_loss,
+                    is_be_reached=bool(position.is_be_reached),
+                    last_swing_sl=position.last_swing_sl,
+                )
+
+                if decision.should_close and decision.exit_reason is not None and decision.exit_price is not None:
+                    exit_reason = (
+                        ExitReason.STOP_LOSS
+                        if decision.exit_reason == TpSlExitReason.STOP_LOSS
+                        else ExitReason.TAKE_PROFIT
+                    )
+                    closed = await self.close_position(
+                        position=position,
+                        exit_price=decision.exit_price,
+                        reason=exit_reason,
+                        _locked=True,
+                    )
                     if closed:
                         closed_slot_ids.append(position.slot_id)
                 else:
+                    if decision.new_stop_loss is not None:
+                        position.stop_loss = decision.new_stop_loss
+                    if decision.new_take_profit is not None:
+                        position.take_profit = decision.new_take_profit
+                    if decision.is_be_reached:
+                        position.is_be_reached = True
+                    if decision.trailing_triggered and decision.last_swing_sl is not None:
+                        position.last_swing_sl = decision.last_swing_sl
                     touched_positions.append(position)
 
             if (touched_orders or touched_positions) and hasattr(self._repository, "commit_candle_updates_async"):
@@ -177,6 +222,8 @@ class PaperExecutionEngine:
             leverage=order.leverage, margin=order.reserved_margin, initial_stop_loss=order.stop_loss,
             stop_loss=order.stop_loss, take_profit=order.take_profit, entry_fee=entry_fee,
             fees=entry_fee, opening_candle_time=candle.time,
+            initial_take_profit=order.take_profit,
+            tp_sl_policy_json=order.tp_sl_policy_json,
             strategy=order.strategy, exchange=order.exchange,
             market_type=order.market_type, risk_reward=order.risk_reward,
         )
