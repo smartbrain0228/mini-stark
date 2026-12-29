@@ -26,14 +26,39 @@ class StatisticsCommands:
         context: ContextTypes.DEFAULT_TYPE,
     ) -> None:
         """
-        Affiche le PnL via le rapport de capital.
+        Affiche le PnL PAPER (3 comptes isolés) et OKX DEMO séparément (aucune donnée LIVE).
         """
-        if self._dashboard is not None and getattr(self._dashboard, "_capital_service", None) is not None:
+        if self._dashboard is not None and (
+            getattr(self._dashboard, "_trading_read_service", None) is not None
+            or getattr(self._dashboard, "_capital_service", None) is not None
+        ):
             from config.trading_mode import TradingEnvironment
-            from telegram.capital_commands import format_capital_report_message
-            rep = await self._dashboard._capital_service.get_capital_report(TradingEnvironment.DEMO)
-            text = format_capital_report_message(rep)
-            markup = TelegramMenus.capital_menu(is_live=False)
+            from telegram.capital_commands import (
+                format_account_summary_block,
+                format_capital_report_message,
+            )
+
+            blocks: list[str] = [
+                "📉 <b>PnL — MINI-STARK</b>\n"
+                "<i>PAPER (3 comptes) et OKX DEMO strictement séparés — 🔒 LIVE verrouillé</i>"
+            ]
+            read_svc = getattr(self._dashboard, "_trading_read_service", None)
+            if read_svc is not None:
+                for env, label in (
+                    (TradingEnvironment.PAPER, "📝 PAPER (paper-01..03)"),
+                    (TradingEnvironment.DEMO, "🧪 OKX DEMO (Sandbox)"),
+                ):
+                    try:
+                        snap = await read_svc.get_environment_snapshot(env)
+                        blocks.append(format_account_summary_block(label, snap))
+                    except Exception as exc:
+                        blocks.append(format_account_summary_block(label, None, error=str(exc)))
+            else:
+                rep = await self._dashboard._capital_service.get_capital_report(TradingEnvironment.DEMO)
+                blocks.append(format_capital_report_message(rep))
+
+            text = "\n\n".join(blocks)
+            markup = TelegramMenus.capital_menu(view_mode="all")
             if update.message is not None:
                 await update.message.reply_text(text=text, parse_mode=ParseMode.HTML, reply_markup=markup)
         else:

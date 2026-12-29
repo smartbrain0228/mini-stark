@@ -315,9 +315,11 @@ class TelegramMenus:
 
     @staticmethod
     def strategies_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
-        """Choix de stratégie."""
+        """Choix de stratégie (Strategy_3 non sélectionnable dans Mini-Stark)."""
         buttons: list[list[InlineKeyboardButton]] = []
         for strat in STRATEGIES:
+            if strat.code == "strategy_3":
+                continue
             buttons.append([
                 InlineKeyboardButton(
                     f"🧠 {strat.name} ({strat.description})",
@@ -556,15 +558,16 @@ class TelegramMenus:
     @staticmethod
     def capital_menu(view_mode: str | bool = "all") -> InlineKeyboardMarkup:
         """
-        Menu d'actions pour le rapport de capital.
-        Supporte :
-        - view_mode = "all" (vue unifiée PAPER + DEMO + LIVE complètement séparés)
+        Menu d'actions pour le rapport de capital Mini-Stark.
+        Supporte exclusivement :
+        - view_mode = "all" (vue PAPER 3 comptes + OKX DEMO séparés ; LIVE verrouillé)
         - view_mode = "paper" (vue filtrée PAPER)
-        - view_mode = "demo" (vue filtrée DEMO)
-        - view_mode = "live" (vue filtrée LIVE)
+        - view_mode = "demo" (vue filtrée OKX DEMO)
         """
         if isinstance(view_mode, bool):
-            view_mode = "live" if view_mode else "demo"
+            view_mode = "demo"
+        if view_mode not in ("all", "paper", "demo"):
+            view_mode = "all"
 
         buttons: list[list[InlineKeyboardButton]] = []
         if view_mode == "all":
@@ -574,7 +577,6 @@ class TelegramMenus:
             buttons.append([
                 InlineKeyboardButton("📝 Mode PAPER", callback_data="capital_view:paper"),
                 InlineKeyboardButton("🧪 Mode DEMO", callback_data="capital_view:demo"),
-                InlineKeyboardButton("🟢 Mode LIVE", callback_data="capital_view:live"),
             ])
         elif view_mode == "paper":
             buttons.append([
@@ -583,25 +585,14 @@ class TelegramMenus:
             ])
             buttons.append([
                 InlineKeyboardButton("🧪 Mode DEMO", callback_data="capital_view:demo"),
-                InlineKeyboardButton("🟢 Mode LIVE", callback_data="capital_view:live"),
             ])
-        elif view_mode == "demo":
+        else:  # demo
             buttons.append([
                 InlineKeyboardButton("🔄 Actualiser", callback_data="capital_refresh:demo"),
                 InlineKeyboardButton("📊 Vue Globale", callback_data="capital_view:all"),
             ])
             buttons.append([
                 InlineKeyboardButton("📝 Mode PAPER", callback_data="capital_view:paper"),
-                InlineKeyboardButton("🟢 Mode LIVE", callback_data="capital_view:live"),
-            ])
-        else:  # live
-            buttons.append([
-                InlineKeyboardButton("🔄 Actualiser", callback_data="capital_refresh:live"),
-                InlineKeyboardButton("📊 Vue Globale", callback_data="capital_view:all"),
-            ])
-            buttons.append([
-                InlineKeyboardButton("📝 Mode PAPER", callback_data="capital_view:paper"),
-                InlineKeyboardButton("🧪 Mode DEMO", callback_data="capital_view:demo"),
             ])
 
         buttons.append([
@@ -616,13 +607,12 @@ class TelegramMenus:
     @staticmethod
     def dashboard_menu() -> InlineKeyboardMarkup:
         """
-        Menu principal interactif (Dashboard).
+        Menu principal interactif Mini-Stark (PAPER & OKX DEMO — LIVE verrouillé).
         """
         buttons = [
             [
                 InlineKeyboardButton("📝 PAPER", callback_data="dash_env:paper"),
                 InlineKeyboardButton("🧪 DEMO", callback_data="dash_env:demo"),
-                InlineKeyboardButton("🔴 LIVE", callback_data="dash_env:live"),
             ],
             [
                 InlineKeyboardButton("📊 Dashboard", callback_data="dash_home"),
@@ -652,8 +642,10 @@ class TelegramMenus:
 
     @staticmethod
     def environment_dashboard_menu(env_code: str) -> InlineKeyboardMarkup:
-        """Navigation dédiée pour un dashboard d'environnement (paper, demo, live)."""
+        """Navigation dédiée pour un dashboard d'environnement (paper, demo)."""
         env_norm = env_code.lower()
+        if env_norm not in ("paper", "demo"):
+            env_norm = "paper"
         return InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("🎯 Slots", callback_data=f"dash_slots_env:{env_norm}"),
@@ -668,15 +660,12 @@ class TelegramMenus:
     @staticmethod
     def slots_env_menu(demo_active: int = 0, live_active: int = 0, paper_active: int = 0) -> InlineKeyboardMarkup:
         """
-        Sélection de l'environnement PAPER / DEMO / LIVE pour les slots.
+        Sélection de l'environnement Mini-Stark : 3 slots PAPER / 3 slots OKX DEMO (LIVE verrouillé).
         """
         buttons = [
             [
-                InlineKeyboardButton(f"📝 PAPER ({paper_active}/10 actifs)", callback_data="dash_slots_env:paper"),
-            ],
-            [
-                InlineKeyboardButton(f"🧪 DEMO ({demo_active}/10 actifs)", callback_data="dash_slots_env:demo"),
-                InlineKeyboardButton(f"🔴 LIVE ({live_active}/5 actifs)", callback_data="dash_slots_env:live"),
+                InlineKeyboardButton(f"📝 PAPER ({paper_active}/3 actifs)", callback_data="dash_slots_env:paper"),
+                InlineKeyboardButton(f"🧪 DEMO ({demo_active}/3 actifs)", callback_data="dash_slots_env:demo"),
             ],
             [
                 InlineKeyboardButton("📋 Tous les slots configurés", callback_data="cfg_configured_slots"),
@@ -792,7 +781,6 @@ class TelegramMenus:
             [
                 InlineKeyboardButton("📝 PAPER", callback_data="dash_positions:paper"),
                 InlineKeyboardButton("🧪 DEMO", callback_data="dash_positions:demo"),
-                InlineKeyboardButton("🔴 LIVE", callback_data="dash_positions:live"),
                 InlineKeyboardButton("🌐 TOUTES", callback_data="dash_positions:all"),
             ]
         ]

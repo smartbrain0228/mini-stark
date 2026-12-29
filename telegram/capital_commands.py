@@ -277,9 +277,22 @@ class CapitalCommands:
             if environment == TradingEnvironment.PAPER:
                 view_mode = "paper"
             elif environment == TradingEnvironment.LIVE:
-                view_mode = "live"
+                msg = "🔒 Environnement LIVE strictement verrouillé dans Mini-Stark."
+                if update.callback_query:
+                    await update.callback_query.answer(msg, show_alert=True)
+                elif update.message:
+                    await update.message.reply_text(msg)
+                return
             else:
                 view_mode = "demo"
+
+        if view_mode == "live":
+            msg = "🔒 Environnement LIVE strictement verrouillé dans Mini-Stark."
+            if update.callback_query:
+                await update.callback_query.answer(msg, show_alert=True)
+            elif update.message:
+                await update.message.reply_text(msg)
+            return
 
         try:
             if self._trading_read_service is not None:
@@ -288,7 +301,7 @@ class CapitalCommands:
                         TradingEnvironment.PAPER
                     )
                     text = (
-                        "💰 <b>ÉTAT DU CAPITAL — PAPER</b>\n\n"
+                        "💰 <b>ÉTAT DU CAPITAL — PAPER (paper-01..03)</b>\n\n"
                         + format_account_summary_block("📝 PAPER (Virtuel)", snap)
                     )
                     reply_markup = TelegramMenus.capital_menu(view_mode="paper")
@@ -297,27 +310,18 @@ class CapitalCommands:
                         TradingEnvironment.DEMO
                     )
                     text = (
-                        "💰 <b>ÉTAT DU CAPITAL — DEMO</b>\n\n"
-                        + format_account_summary_block("🧪 DEMO (OKX Sandbox)", snap)
+                        "💰 <b>ÉTAT DU CAPITAL — OKX DEMO</b>\n\n"
+                        + format_account_summary_block("🧪 OKX DEMO (Sandbox)", snap)
                     )
                     reply_markup = TelegramMenus.capital_menu(view_mode="demo")
-                elif view_mode == "live":
-                    snap = await self._trading_read_service.get_environment_snapshot(
-                        TradingEnvironment.LIVE
-                    )
-                    text = (
-                        "💰 <b>ÉTAT DU CAPITAL — LIVE</b>\n\n"
-                        + format_account_summary_block("🔴 LIVE (Réel)", snap)
-                    )
-                    reply_markup = TelegramMenus.capital_menu(view_mode="live")
                 else:
                     blocks: list[str] = [
-                        "💰 <b>ÉTAT GLOBAL DU CAPITAL</b>\n<i>Environnements strictement isolés</i>"
+                        "💰 <b>ÉTAT GLOBAL DU CAPITAL — MINI-STARK</b>\n"
+                        "<i>Environnements strictement isolés — 🔒 LIVE verrouillé</i>"
                     ]
                     for env, label in (
-                        (TradingEnvironment.PAPER, "📝 PAPER (Virtuel)"),
-                        (TradingEnvironment.DEMO, "🧪 DEMO (OKX Sandbox)"),
-                        (TradingEnvironment.LIVE, "🔴 LIVE (Réel)"),
+                        (TradingEnvironment.PAPER, "📝 PAPER (3 comptes virtuels)"),
+                        (TradingEnvironment.DEMO, "🧪 OKX DEMO (Sandbox)"),
                     ):
                         try:
                             snap = await self._trading_read_service.get_environment_snapshot(env)
@@ -331,7 +335,7 @@ class CapitalCommands:
             else:
                 if view_mode == "paper":
                     text = (
-                        "💰 <b>ÉTAT DU CAPITAL — PAPER</b>\n\n"
+                        "💰 <b>ÉTAT DU CAPITAL — PAPER (paper-01..03)</b>\n\n"
                         "⚠️ Service de lecture PAPER non initialisé."
                     )
                     reply_markup = TelegramMenus.capital_menu(view_mode="paper")
@@ -341,20 +345,15 @@ class CapitalCommands:
                     )
                     text = format_capital_report_message(demo_data)
                     reply_markup = TelegramMenus.capital_menu(view_mode="demo")
-                elif view_mode == "live":
-                    live_data = await self._capital_service.get_capital_report(
-                        TradingEnvironment.LIVE
-                    )
-                    text = format_capital_report_message(live_data)
-                    reply_markup = TelegramMenus.capital_menu(view_mode="live")
                 else:  # view_mode == "all"
                     demo_data = await self._capital_service.get_capital_report(
                         TradingEnvironment.DEMO
                     )
-                    live_data = await self._capital_service.get_capital_report(
-                        TradingEnvironment.LIVE
+                    text = (
+                        "💰 <b>ÉTAT GLOBAL DU CAPITAL — MINI-STARK</b>\n"
+                        "<i>🔒 LIVE strictement verrouillé</i>\n\n"
+                        + format_capital_report_message(demo_data)
                     )
-                    text = format_capital_overview_message(demo_data, live_data)
                     reply_markup = TelegramMenus.capital_menu(view_mode="all")
 
             if update.callback_query:

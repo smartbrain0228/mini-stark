@@ -108,8 +108,8 @@ class AdminCommands:
             "━━━━━━━━━━━━━━━━━━━━\n"
             "• Version : <code>1.2.0 (Senior Multi-Slots Edition)</code>\n"
             "• Architecture : SMC (Smart Money Concepts) + Dual Timeframe\n"
-            "• Sécurité : Auth Chat ID + Isolation DEMO/LIVE étanche\n"
-            "• Slots : 15 slots isolés (10 DEMO / 5 LIVE)\n"
+            "• Sécurité : Auth Chat ID + Isolation PAPER/DEMO étanche — 🔒 LIVE verrouillé\n"
+            "• Slots : 6 slots isolés (3 PAPER / 3 OKX DEMO — LIVE verrouillé)\n"
         )
         if update.message is not None:
             await update.message.reply_text(

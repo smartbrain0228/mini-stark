@@ -1076,6 +1076,12 @@ class ConfigCommands:
                             )
                             return
             elif field == "strategy":
+                if val == "strategy_3":
+                    await query.answer(
+                        "🚧 Strategy_3 est un emplacement réservé non implémenté.",
+                        show_alert=True,
+                    )
+                    return
                 strat = get_strategy(val)
             elif field == "strat_tf":
                 strat_tf = get_profile(int(val))

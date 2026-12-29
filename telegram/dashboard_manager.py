@@ -395,37 +395,35 @@ class DashboardManager:
                         demo_active += 1
 
         text = (
-            "🎯 <b>GESTION DES SLOTS</b>\n"
+            "🎯 <b>GESTION DES SLOTS — MINI-STARK</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "Sélectionnez l'environnement à superviser :\n\n"
-            f"• 📝 <b>PAPER (Virtuel) :</b> {paper_active}/10 slots actifs\n"
-            f"• 🧪 <b>DEMO (Testnet) :</b> {demo_active}/10 slots actifs\n"
-            f"• 🔴 <b>LIVE (Production) :</b> {live_active}/5 slots actifs\n"
+            f"• 📝 <b>PAPER (Virtuel) :</b> {paper_active}/3 slots actifs\n"
+            f"• 🧪 <b>OKX DEMO (Testnet) :</b> {demo_active}/3 slots actifs\n"
+            "• 🔒 <b>LIVE :</b> Verrouillé\n"
         )
         markup = TelegramMenus.slots_env_menu(
             demo_active=demo_active,
-            live_active=live_active,
+            live_active=0,
             paper_active=paper_active,
         )
         await self._safe_edit_message(query, text=text, parse_mode="HTML", reply_markup=markup)
 
     async def show_slots_list(self, query: Any, env_name: str) -> None:
-        """Affiche la liste des slots pour l'environnement sélectionné."""
+        """Affiche la liste des 3 slots Mini-Stark pour l'environnement sélectionné (PAPER ou DEMO)."""
         env_low = env_name.lower()
-        is_paper = (env_low == "paper")
-        is_live = (env_low == "live")
-        if is_paper:
-            slots = PAPER_SLOTS
+        if env_low == "paper":
+            slots = PAPER_SLOTS[:3]
             env_title = "PAPER (Virtuel)"
             tag = "📝"
-        elif is_live:
-            slots = LIVE_SLOTS
-            env_title = "LIVE (Production)"
-            tag = "🔴"
-        else:
-            slots = DEMO_SLOTS
-            env_title = "DEMO (Testnet)"
+        elif env_low == "demo":
+            slots = DEMO_SLOTS[:3]
+            env_title = "OKX DEMO (Testnet)"
             tag = "🧪"
+        else:
+            await query.answer("🔒 Environnement LIVE strictement verrouillé dans Mini-Stark.", show_alert=True)
+            return
+        is_live = False
 
         states_dict: dict[str, Any] = {}
         if self._orchestrator is not None:
@@ -998,7 +996,7 @@ class DashboardManager:
             "━━━━━━━━━━━━━━━━━━━━\n"
             "⚠️ <b>ATTENTION : ACTION CRITIQUE</b>\n\n"
             "Cette action va immédiatement :\n"
-            "• Passer l'ensemble des 15 slots (DEMO & LIVE) à l'état <b>STOPPED</b>.\n"
+            "• Passer l'ensemble des 6 slots isolés (3 PAPER / 3 OKX DEMO — LIVE verrouillé) à l'état <b>STOPPED</b>.\n"
             "• Bloquer tous les signaux et nouveaux ordres d'achat/vente.\n"
             "• Purger les signaux manuels en attente.\n\n"
             "<i>Note : Les positions actuellement ouvertes ne seront PAS fermées automatiquement.</i>\n\n"
@@ -1057,8 +1055,8 @@ class DashboardManager:
 
         elif data.startswith("dash_env:"):
             env_name = data.split(":", 1)[1]
-            if env_name not in ("paper", "demo", "live"):
-                await query.answer("Environnement invalide.", show_alert=True)
+            if env_name not in ("paper", "demo"):
+                await query.answer("🔒 Environnement LIVE strictement verrouillé dans Mini-Stark.", show_alert=True)
                 return
             await query.answer()
             await self.show_environment_dashboard(query, env_name)
@@ -1070,8 +1068,8 @@ class DashboardManager:
 
         elif data.startswith("dash_slots_env:"):
             env_name = data.split(":", 1)[1]
-            if env_name not in ("paper", "demo", "live"):
-                await query.answer("Environnement invalide.", show_alert=True)
+            if env_name not in ("paper", "demo"):
+                await query.answer("🔒 Environnement LIVE strictement verrouillé dans Mini-Stark.", show_alert=True)
                 return
             await query.answer()
             await self.show_slots_list(query, env_name)
@@ -1102,7 +1100,7 @@ class DashboardManager:
         # 4. Positions & Clôture manuelle
         elif data.startswith("dash_positions:"):
             filter_env = data.split(":", 1)[1]
-            if filter_env not in ("paper", "demo", "live", "all"):
+            if filter_env not in ("paper", "demo", "all"):
                 filter_env = "all"
             await self.show_positions_callback(query, filter_env)
 
@@ -1147,14 +1145,32 @@ class DashboardManager:
             await query.answer()
             await self.show_risk_overview(query)
 
-        # 9. Capital
+        # 9. Capital (PAPER 3 comptes isolés + OKX DEMO — LIVE verrouillé)
         elif data == "dash_capital":
             await query.answer()
-            if self._capital_service is not None:
-                from telegram.capital_commands import format_capital_overview_message
+            blocks: list[str] = [
+                "💰 <b>ÉTAT GLOBAL DU CAPITAL — MINI-STARK</b>\n"
+                "<i>PAPER (3 comptes) et OKX DEMO strictement isolés — 🔒 LIVE verrouillé</i>"
+            ]
+            if self._trading_read_service is not None:
+                from telegram.capital_commands import format_account_summary_block
+                for env, label in (
+                    (TradingEnvironment.PAPER, "📝 PAPER (3 comptes virtuels)"),
+                    (TradingEnvironment.DEMO, "🧪 OKX DEMO (Sandbox)"),
+                ):
+                    try:
+                        snap = await self._trading_read_service.get_environment_snapshot(env)
+                        blocks.append(format_account_summary_block(label, snap))
+                    except Exception as env_exc:
+                        blocks.append(format_account_summary_block(label, None, error=str(env_exc)))
+                text = "\n\n".join(blocks)
+                markup = TelegramMenus.capital_menu(view_mode="all")
+                await self._safe_edit_message(query, text=text, parse_mode="HTML", reply_markup=markup)
+            elif self._capital_service is not None:
+                from telegram.capital_commands import format_capital_report_message
                 demo_rep = await self._capital_service.get_capital_report(TradingEnvironment.DEMO)
-                live_rep = await self._capital_service.get_capital_report(TradingEnvironment.LIVE)
-                text = format_capital_overview_message(demo_rep, live_rep)
+                blocks.append(format_capital_report_message(demo_rep))
+                text = "\n\n".join(blocks)
                 markup = TelegramMenus.capital_menu(view_mode="all")
                 await self._safe_edit_message(query, text=text, parse_mode="HTML", reply_markup=markup)
 

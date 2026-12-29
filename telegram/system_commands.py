@@ -103,7 +103,7 @@ class SystemCommands:
             "<b>NAVIGATION & SUPERVISION</b>",
             "• <code>/start</code> : Dashboard interactif principal",
             "• <code>/status</code> : État global du bot et des gateways",
-            "• <code>/slots</code> : Gestion et pilotage des 15 slots (DEMO & LIVE)",
+            "• <code>/slots</code> : Gestion et pilotage des 6 slots isolés (3 PAPER / 3 OKX DEMO — LIVE verrouillé)",
             "• <code>/positions</code> : Consultation et clôture des positions ouvertes",
             "• <code>/signals</code> : Derniers signaux SMC générés",
             "• <code>/trades</code> : Historique des trades clôturés",
@@ -116,7 +116,7 @@ class SystemCommands:
             "",
             "<b>SÉCURITÉ</b>",
             "• L'accès est strictement verrouillé à votre Telegram Chat ID.",
-            "• Les comptes DEMO et LIVE sont 100 % étanches.",
+            "• Les comptes PAPER et OKX DEMO sont 100 % étanches (LIVE verrouillé).",
             "• Les confirmations sont obligatoires pour toutes les actions sensibles.",
         ]
         if update.message is not None:
