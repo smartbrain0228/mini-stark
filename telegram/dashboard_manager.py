@@ -1224,9 +1224,12 @@ class DashboardManager:
 
         # 4. Positions & Clôture manuelle
         elif data.startswith("dash_positions:"):
-            filter_env = data.split(":", 1)[1]
-            if filter_env not in ("paper", "demo", "all"):
-                filter_env = "all"
+            filter_env = data.split(":", 1)[1].lower()
+            if filter_env in ("paper", "demo"):
+                self.set_active_env(user_id, filter_env)
+            else:
+                active_env = self.get_active_env(user_id)
+                filter_env = active_env if active_env in ("paper", "demo") else "all"
             await self.show_positions_callback(query, filter_env)
 
         elif data.startswith("dash_pos_close_prompt:"):

@@ -208,3 +208,102 @@ async def test_dashboard_stats_and_settings_navigation() -> None:
     with patch("telegram.dashboard_manager.is_authorized", return_value=True):
         await dm.handle_callback(u_set, None)
     assert "PARAMÈTRES" in q_set.edit_message_text.await_args.kwargs["text"]
+
+
+def test_no_global_legacy_routes_in_paper_and_demo_menus() -> None:
+    paper_menus = [
+        TelegramMenus.environment_dashboard_menu("paper"),
+        TelegramMenus.slots_menu_for_env("paper"),
+        TelegramMenus.statistics_menu("paper"),
+        TelegramMenus.slot_details_menu("paper-01"),
+        TelegramMenus.slot_detail_menu("paper-01", "STOPPED"),
+        TelegramMenus.positions_menu([], filter_env="paper"),
+        TelegramMenus.position_close_confirm_menu("paper-01", "BTCUSDT"),
+    ]
+    for m in paper_menus:
+        for text, cb in _buttons(m):
+            assert cb != "cfg_configured_slots"
+            assert cb != "dash_positions:all"
+            assert cb != "cfg_list"
+            assert cb != "dash_signals"
+            assert "demo" not in cb.lower()
+
+    demo_menus = [
+        TelegramMenus.environment_dashboard_menu("demo"),
+        TelegramMenus.slots_menu_for_env("demo"),
+        TelegramMenus.statistics_menu("demo"),
+        TelegramMenus.slot_details_menu("demo-01"),
+        TelegramMenus.slot_detail_menu("demo-01", "STOPPED"),
+        TelegramMenus.positions_menu([], filter_env="demo"),
+        TelegramMenus.position_close_confirm_menu("demo-01", "BTCUSDT"),
+    ]
+    for m in demo_menus:
+        for text, cb in _buttons(m):
+            assert cb != "cfg_configured_slots"
+            assert cb != "dash_positions:all"
+            assert cb != "cfg_list"
+            assert cb != "dash_signals"
+            assert "paper" not in cb.lower()
+
+
+def test_position_close_cancel_and_back_preserve_environment() -> None:
+    p_cancel = [cb for _, cb in _buttons(TelegramMenus.position_close_confirm_menu("paper-01", "BTCUSDT"))]
+    assert "dash_positions:paper" in p_cancel
+    assert "dash_positions:all" not in p_cancel
+
+    d_cancel = [cb for _, cb in _buttons(TelegramMenus.position_close_confirm_menu("demo-02", "ETHUSDT"))]
+    assert "dash_positions:demo" in d_cancel
+    assert "dash_positions:all" not in d_cancel
+
+    # slots_env_menu ne expose plus cfg_configured_slots
+    env_cbs = [cb for _, cb in _buttons(TelegramMenus.slots_env_menu(demo_active=1, paper_active=1))]
+    assert "cfg_configured_slots" not in env_cbs
+
+
+def test_market_streams_and_configured_slots_menus_stay_contextual() -> None:
+    ms_p = [cb for _, cb in _buttons(TelegramMenus.market_streams_menu("paper"))]
+    assert "dash_env:paper" in ms_p
+    assert "cfg_list" not in ms_p
+
+    ms_global = [cb for _, cb in _buttons(TelegramMenus.market_streams_menu())]
+    assert "dash_home" in ms_global
+    assert "cfg_list" not in ms_global
+
+    cs_d = [cb for _, cb in _buttons(TelegramMenus.configured_slots_menu([], "demo"))]
+    assert "dash_env:demo" in cs_d
+    assert "cfg_list" not in cs_d
+
+
+def test_format_slot_display_and_streams_support_none_profile_with_timeframe_roles() -> None:
+    from config.mode import TradingMode
+    from config.risk_profiles import RiskType
+    from config.strategies import get_strategy
+    from core.models.slot_config import SlotConfig
+    from core.models.timeframe_roles import TimeframeRoleConfig
+    from core.slot_registry import get_slot
+
+    cfg = SlotConfig(
+        asset_symbol="BTCUSDT",
+        strategy=get_strategy("strategy_1"),
+        strategy_timeframe_profile=None,
+        timeframe_roles=TimeframeRoleConfig(
+            roles={"context": "4h", "liquidity": "15m", "structure": "15m", "entry": "15m"},
+            trigger_role="entry",
+        ),
+        execution_mode=TradingMode.AUTO,
+        capital_max=150.0,
+        risk_type=RiskType.FIXED,
+        risk_max=10.0,
+        leverage_max=5,
+        paper_initial_capital=1000.0,
+    )
+    cmd = ConfigCommands(repository=SimpleNamespace(), trade_repository=None, orchestrator=None)
+    streams_text = cmd._format_slot_streams_block(cfg)
+    assert "Spot HTF (4H)" in streams_text
+    assert "Futures HTF (4H)" in streams_text
+    assert "Futures LTF (15M)" in streams_text
+
+    display_text = cmd._format_slot_display(slot=get_slot("paper-01"), config=cfg)
+    assert "📝 PAPER (Virtuel)" in display_text
+    assert "4H" in display_text
+    assert "15M" in display_text

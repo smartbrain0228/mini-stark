@@ -22,6 +22,7 @@ from config.timeframe_profiles import (
     TIMEFRAME_PROFILES,
 )
 from config.trading_mode import TradingEnvironment
+from telegram.env_labels import format_environment_badge
 from core.slot_registry import DEMO_SLOTS, LIVE_SLOTS, PAPER_SLOTS
 
 
@@ -144,20 +145,24 @@ class TelegramMenus:
             InlineKeyboardButton("🏠 Menu", callback_data="dash_home"),
         ])
         return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def market_streams_menu(env_code: str | None = None) -> InlineKeyboardMarkup:
         """
         Clavier pour la vue d'état des flux marché (Spot / Futures).
         """
+        back_cb = f"dash_env:{env_code}" if env_code in ("paper", "demo") else "dash_home"
         return InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("🔄 Actualiser", callback_data="cfg_streams_status"),
-                InlineKeyboardButton("🔙 Retour", callback_data="cfg_list"),
+                InlineKeyboardButton("🔙 Retour", callback_data=back_cb),
             ]
         ])
 
     @staticmethod
-    def configured_slots_menu(configured_slots: list[Slot]) -> InlineKeyboardMarkup:
+    def configured_slots_menu(configured_slots: list[Slot], env_code: str | None = None) -> InlineKeyboardMarkup:
         """
-        Clavier pour la vue des slots configurés.
+        Clavier pour la vue des slots configurés (indépendante).
         Chaque slot configuré possède un bouton cliquable ouvrant directement sa vue de détail.
         """
         buttons: list[list[InlineKeyboardButton]] = []
@@ -165,7 +170,7 @@ class TelegramMenus:
 
         for slot in configured_slots:
             num = slot.slot_id.split("-")[-1]
-            tag = "🔴" if slot.trading_mode == TradingEnvironment.LIVE else "🧪"
+            tag = format_environment_badge(slot.trading_mode)
             row.append(
                 InlineKeyboardButton(
                     f"{num} • {slot.slot_id} {tag}",
@@ -178,9 +183,10 @@ class TelegramMenus:
         if row:
             buttons.append(row)
 
+        back_cb = f"dash_env:{env_code}" if env_code in ("paper", "demo") else "dash_home"
         buttons.append([
             InlineKeyboardButton("🔄 Actualiser", callback_data="cfg_configured_slots"),
-            InlineKeyboardButton("🔙 Retour", callback_data="cfg_list"),
+            InlineKeyboardButton("🔙 Retour", callback_data=back_cb),
         ])
         return InlineKeyboardMarkup(buttons)
 
@@ -731,9 +737,6 @@ class TelegramMenus:
                 InlineKeyboardButton(f"🧪 DEMO ({demo_active}/3 actifs)", callback_data="dash_slots_env:demo"),
             ],
             [
-                InlineKeyboardButton("📋 Tous les slots configurés", callback_data="cfg_configured_slots"),
-            ],
-            [
                 InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
             ],
         ]
@@ -784,6 +787,8 @@ class TelegramMenus:
         """
         Fiche d'action d'un slot spécifique.
         """
+        env_code = "paper" if slot_id.startswith("paper-") else ("live" if is_live else "demo")
+        env_stats_label = "Stats Paper" if env_code == "paper" else "Stats Demo"
         st_val = getattr(state, "value", str(state)).upper() if state is not None else "UNCONFIGURED"
         buttons: list[list[InlineKeyboardButton]] = [
             [
@@ -791,7 +796,7 @@ class TelegramMenus:
                 InlineKeyboardButton("📊 Position", callback_data=f"dash_slot_pos:{slot_id}"),
             ],
             [
-                InlineKeyboardButton("🧠 Signaux", callback_data="dash_signals"),
+                InlineKeyboardButton(f"📈 {env_stats_label}", callback_data=f"dash_stats_env:{env_code}"),
                 InlineKeyboardButton("📡 Streams", callback_data="dash_streams"),
             ],
         ]
@@ -809,7 +814,6 @@ class TelegramMenus:
             action_row.append(InlineKeyboardButton("▶️ Démarrer", callback_data=f"dash_slot_act:{slot_id}:start"))
         buttons.append(action_row)
 
-        env_code = "paper" if slot_id.startswith("paper-") else ("live" if is_live else "demo")
         buttons.append([
             InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_slot:{slot_id}"),
             InlineKeyboardButton("🔙 Liste Slots", callback_data=f"dash_slots_env:{env_code}"),
@@ -840,15 +844,15 @@ class TelegramMenus:
     @staticmethod
     def positions_menu(positions: list[Any], filter_env: str = "all") -> InlineKeyboardMarkup:
         """
-        Menu des positions ouvertes avec filtres et actions de clôture.
+        Menu des positions ouvertes strictement isolé lorsqu'un contexte paper/demo est actif.
         """
-        buttons: list[list[InlineKeyboardButton]] = [
-            [
+        env_norm = filter_env.lower()
+        buttons: list[list[InlineKeyboardButton]] = []
+        if env_norm not in ("paper", "demo"):
+            buttons.append([
                 InlineKeyboardButton("📝 PAPER", callback_data="dash_positions:paper"),
-                InlineKeyboardButton("🧪 DEMO", callback_data="dash_positions:demo"),
-                InlineKeyboardButton("🌐 TOUTES", callback_data="dash_positions:all"),
-            ]
-        ]
+                InlineKeyboardButton("🧪 OKX DEMO", callback_data="dash_positions:demo"),
+            ])
 
         for p in positions:
             slot_obj = getattr(p, "slot", None)
@@ -860,17 +864,25 @@ class TelegramMenus:
                     InlineKeyboardButton(f"❌ Fermer {symbol} ({slot_id})", callback_data=f"dash_pos_close_prompt:{slot_id}:{symbol}")
                 ])
 
-        buttons.append([
-            InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_positions:{filter_env}"),
-            InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
-        ])
+        if env_norm in ("paper", "demo"):
+            back_label = "🔙 Paper Trading" if env_norm == "paper" else "🔙 OKX Demo"
+            buttons.append([
+                InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_positions:{env_norm}"),
+                InlineKeyboardButton(back_label, callback_data=f"dash_env:{env_norm}"),
+            ])
+        else:
+            buttons.append([
+                InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_positions:{filter_env}"),
+                InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+            ])
         return InlineKeyboardMarkup(buttons)
 
     @staticmethod
     def position_close_confirm_menu(slot_id: str, symbol: str, is_live: bool = False) -> InlineKeyboardMarkup:
         """
-        Confirmation de fermeture manuelle de position.
+        Confirmation de fermeture manuelle de position avec retour contextuel Paper / Demo.
         """
+        cancel_env = "paper" if slot_id.startswith("paper-") else "demo"
         confirm_btn = (
             InlineKeyboardButton("🔴 CONFIRMER FERMETURE LIVE", callback_data=f"dash_pos_close_confirm:{slot_id}:{symbol}")
             if is_live
@@ -879,7 +891,7 @@ class TelegramMenus:
         buttons = [
             [
                 confirm_btn,
-                InlineKeyboardButton("❌ Annuler", callback_data="dash_positions:all"),
+                InlineKeyboardButton("❌ Annuler", callback_data=f"dash_positions:{cancel_env}"),
             ]
         ]
         return InlineKeyboardMarkup(buttons)

@@ -398,18 +398,32 @@ class ConfigCommands:
         except Exception:
             return "🔴 Déconnecté / erreur"
 
+    @staticmethod
+    def _resolve_slot_htf_ltf(config: SlotConfig) -> tuple[str, str, str]:
+        """Résout (htf, ltf, profile_label) même lorsque strategy_timeframe_profile est None."""
+        profile = getattr(config, "strategy_timeframe_profile", None)
+        if profile is not None:
+            return str(profile.htf).lower(), str(profile.ltf).lower(), str(profile.name)
+        roles = getattr(config, "timeframe_roles", None)
+        if roles is not None:
+            htf = str(roles.get("context") or "1d").lower()
+            ltf = str(roles.get("entry") or roles.get("structure") or "1h").lower()
+            return htf, ltf, "Personnalisé"
+        return "1d", "1h", "—"
+
     def _format_slot_streams_block(self, config: SlotConfig) -> str:
         """
         Formate la section textuelle '📡 FLUX MARCHÉ' pour un slot donné
         en résolvant à la demande l'état réel des flux nécessaires sur les WebSockets.
         """
         symbol = config.asset_symbol.upper()
-        htf_str = config.strategy_timeframe_profile.htf.upper()
-        ltf_str = config.strategy_timeframe_profile.ltf.upper()
+        htf_raw, ltf_raw, _ = self._resolve_slot_htf_ltf(config)
+        htf_str = htf_raw.upper()
+        ltf_str = ltf_raw.upper()
 
-        spot_htf_stream = f"{symbol.lower()}@kline_{config.strategy_timeframe_profile.htf.lower()}"
-        futures_htf_stream = f"{symbol.lower()}@kline_{config.strategy_timeframe_profile.htf.lower()}"
-        futures_ltf_stream = f"{symbol.lower()}@kline_{config.strategy_timeframe_profile.ltf.lower()}"
+        spot_htf_stream = f"{symbol.lower()}@kline_{htf_raw}"
+        futures_htf_stream = f"{symbol.lower()}@kline_{htf_raw}"
+        futures_ltf_stream = f"{symbol.lower()}@kline_{ltf_raw}"
 
         # 1. Spot HTF
         spot_htf_status = self._format_stream_status_label(self._spot_ws, spot_htf_stream)
@@ -496,6 +510,7 @@ class ConfigCommands:
 
         err_block = f"\n❌ <b>Erreur de validation :</b> {error_msg}\n" if error_msg else ""
 
+        htf_raw, ltf_raw, profile_label = self._resolve_slot_htf_ltf(config)
         return (
             f"{status_header}"
             f"🎰 <b>SLOT {slot.slot_id}</b>\n\n"
@@ -505,9 +520,9 @@ class ConfigCommands:
             f"📊 <b>STRATÉGIE</b>\n"
             f"• <b>Actif :</b> <code>{config.asset_symbol}</code>\n"
             f"• <b>Stratégie :</b> {config.strategy.name} (<code>{config.strategy.code}</code>)\n"
-            f"• <b>HTF :</b> <code>{config.strategy_timeframe_profile.htf.upper()}</code>\n"
-            f"• <b>LTF :</b> <code>{config.strategy_timeframe_profile.ltf.upper()}</code> "
-            f"(<i>{config.strategy_timeframe_profile.name}</i>)\n\n"
+            f"• <b>HTF :</b> <code>{htf_raw.upper()}</code>\n"
+            f"• <b>LTF :</b> <code>{ltf_raw.upper()}</code> "
+            f"(<i>{profile_label}</i>)\n\n"
             f"{streams_block}"
             f"⚙️ <b>EXÉCUTION</b>\n"
             f"• <b>Mode :</b> <b>{config.execution_mode.value.upper()}</b>\n"
