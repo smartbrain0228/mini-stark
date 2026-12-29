@@ -27,6 +27,7 @@ from core.models.slot_config import SlotConfig
 from core.slot_registry import ALL_SLOTS, get_slot
 from storage.sqlite_slot_configs import SqliteSlotConfigRepository
 from telegram.auth import is_authorized
+from telegram.env_labels import format_environment_label
 from telegram.menus import TelegramMenus
 
 import logging
@@ -460,7 +461,7 @@ class ConfigCommands:
     ) -> str:
         """Formate la présentation textuelle complète d'un slot."""
         is_live = slot.trading_mode == TradingEnvironment.LIVE
-        env_label = "🔴 LIVE" if is_live else "🧪 DEMO"
+        env_label = format_environment_label(slot.trading_mode)
         status_header = "📝 <b>MODIFICATION EN COURS (Brouillon non sauvegardé)</b>\n" if is_draft else ""
         live_warning = "\n⚠️ <b>ENVIRONNEMENT LIVE — ARGENT RÉEL</b>\n" if is_live else ""
 

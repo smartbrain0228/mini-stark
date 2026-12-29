@@ -18,6 +18,7 @@ from telegram.ext import ContextTypes
 
 from config.trading_mode import TradingEnvironment
 from telegram.auth import is_authorized
+from telegram.env_labels import format_environment_badge, format_environment_label
 from telegram.menus import TelegramMenus
 
 if TYPE_CHECKING:
@@ -27,13 +28,11 @@ logger = logging.getLogger(__name__)
 
 
 def _format_environment_block(data: CapitalReportData) -> list[str]:
-    """Formate le bloc financier d'un environnement (DEMO ou LIVE)."""
-    is_live = data.environment == TradingEnvironment.LIVE
-    badge = "🟥" if is_live else "🟦"
-    env_title = "LIVE (Production)" if is_live else "DEMO (Testnet)"
+    """Formate le bloc financier d'un environnement (PAPER, OKX DEMO ou LIVE)."""
+    env_label = format_environment_label(data.environment)
 
     lines: list[str] = [
-        f"{badge} <b>{env_title}</b>",
+        f"<b>{env_label}</b>",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
 
@@ -105,14 +104,12 @@ def format_capital_overview_message(
 
 def format_capital_report_message(data: CapitalReportData) -> str:
     """
-    Formate le rapport détaillé d'un environnement unique (DEMO ou LIVE).
+    Formate le rapport détaillé d'un environnement unique (PAPER, OKX DEMO ou LIVE).
     """
-    is_live = data.environment == TradingEnvironment.LIVE
-    badge = "🟥" if is_live else "🟦"
-    env_title = "LIVE (Production)" if is_live else "DEMO (Testnet)"
+    env_label = format_environment_label(data.environment)
 
     lines: list[str] = [
-        f"💰 <b>RAPPORT CAPITAL — {badge} {env_title}</b>",
+        f"💰 <b>RAPPORT CAPITAL — {env_label}</b>",
         "━━━━━━━━━━━━━━━━━━━━",
         "",
         "🏦 <b>SOLDE EXCHANGE</b>",

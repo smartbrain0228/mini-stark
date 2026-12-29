@@ -30,6 +30,11 @@ from config.trading_mode import TradingEnvironment
 from core.models.slot import Slot
 from core.slot_registry import ALL_SLOTS, DEMO_SLOTS, LIVE_SLOTS, PAPER_SLOTS, get_slot
 from telegram.auth import is_authorized
+from telegram.env_labels import (
+    format_environment_badge,
+    format_environment_label,
+    format_environment_short,
+)
 from telegram.menus import TelegramMenus
 
 logger = logging.getLogger(__name__)
@@ -612,11 +617,12 @@ class DashboardManager:
             else f"Voulez-vous {action_label} le slot <b>{slot_id}</b> ?\n"
         )
 
+        env_label = format_environment_label(slot.trading_mode)
         text = (
             f"⚙️ <b>ACTION RUNTIME SUR {slot_id}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"{warning_text}\n"
-            f"Environnement : {'🔴 LIVE' if is_live else '🧪 DEMO'}\n"
+            f"Environnement : {env_label}\n"
             f"Action : <b>{action_label}</b>\n"
         )
         markup = TelegramMenus.slot_action_confirm_menu(slot_id, action, is_live)
@@ -735,8 +741,8 @@ class DashboardManager:
                 else:
                     slot_obj = getattr(p, "slot", None)
                     slot_id = getattr(slot_obj, "slot_id", "N/A")
-                    is_live = (getattr(slot_obj, "trading_mode", None) == TradingEnvironment.LIVE)
-                    env_tag = "🔴 LIVE" if is_live else "🧪 DEMO"
+                    slot_env = getattr(slot_obj, "trading_mode", None)
+                    env_tag = format_environment_short(slot_env) if isinstance(slot_env, TradingEnvironment) else "❓ INCONNU"
                     side_val = getattr(getattr(p, "side", None), "value", str(p.side))
                     side_icon = "🟢" if "BUY" in side_val.upper() or "LONG" in side_val.upper() else "🔴"
                     lev = getattr(getattr(p, "leverage_profile", None), "value", 1)
@@ -775,11 +781,12 @@ class DashboardManager:
             else ""
         )
 
+        env_tag = format_environment_short(slot.trading_mode)
         text = (
             f"❌ <b>CLÔTURE MANUELLE DE POSITION</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"{warning}\n"
-            f"• Slot : <code>{slot_id}</code> ({'🔴 LIVE' if is_live else '🧪 DEMO'})\n"
+            f"• Slot : <code>{slot_id}</code> ({env_tag})\n"
             f"• Symbole : <b>{symbol}</b>\n\n"
             f"Confirmez-vous l'ordre de fermeture immédiate sur l'Exchange ?"
         )
@@ -911,8 +918,8 @@ class DashboardManager:
             # Afficher les 5 plus récents
             for t in closed_trades[-5:]:
                 slot_id = getattr(getattr(t, "slot", None), "slot_id", "N/A")
-                is_live = getattr(getattr(t, "slot", None), "trading_mode", None) == TradingEnvironment.LIVE
-                tag = "🔴" if is_live else "🧪"
+                slot_env = getattr(getattr(t, "slot", None), "trading_mode", None)
+                tag = format_environment_badge(slot_env) if isinstance(slot_env, TradingEnvironment) else "❓"
                 side = getattr(getattr(t, "side", None), "value", str(t.side))
                 pnl = self._extract_trade_pnl(t)
                 sign = "+" if pnl >= 0 else ""
@@ -1008,8 +1015,7 @@ class DashboardManager:
             for sid, ctx in loaded.items():
                 slot = ctx.slot
                 cfg = ctx.config
-                is_live = (slot.trading_mode == TradingEnvironment.LIVE)
-                tag = "🔴 LIVE" if is_live else "🧪 DEMO"
+                tag = format_environment_short(slot.trading_mode)
                 r_type = getattr(getattr(cfg, "risk_type", None), "value", "USDT")
                 lines.append(f"{tag} <b>{sid}</b> ({cfg.asset_symbol})")
                 lines.append(f"• Capital Max : <code>{cfg.capital_max} USDT</code>")
