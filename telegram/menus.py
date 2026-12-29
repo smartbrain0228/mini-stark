@@ -635,6 +635,9 @@ class TelegramMenus:
                 InlineKeyboardButton("🩺 Santé", callback_data="dash_health"),
             ],
             [
+                InlineKeyboardButton("🔄 Actualiser l'état / Flux", callback_data="dash_streams"),
+            ],
+            [
                 InlineKeyboardButton("🛑 Emergency Stop", callback_data="dash_emerg_prompt"),
             ],
         ]

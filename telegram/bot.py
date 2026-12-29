@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
 from typing import Any
 
-from telegram import Bot
+from telegram import Bot, Update
 from telegram.error import (
     BadRequest,
     Conflict,
@@ -23,6 +24,10 @@ from telegram.request import HTTPXRequest
 from config.settings import (
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
+    TELEGRAM_MODE,
+    TELEGRAM_WEBHOOK_SECRET,
+    TELEGRAM_WEBHOOK_URL,
+    validate_telegram_webhook_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,13 +54,30 @@ class TelegramBot:
         pool_timeout: float = 15.0,
         polling_timeout: int = 15,
         init_max_attempts: int = 3,
+        mode: str | None = None,
+        webhook_url: str | None = None,
+        webhook_secret: str | None = None,
+        dedup_max_size: int = 500,
+        pending_queue_max_size: int = 100,
     ) -> None:
 
         self._chat_id = TELEGRAM_CHAT_ID
+        self._mode = (mode if mode is not None else TELEGRAM_MODE).strip().lower()
+        if self._mode not in ("polling", "webhook"):
+            raise ValueError(f"Mode Telegram invalide : {self._mode!r} (attendu 'polling' ou 'webhook').")
+        self._webhook_url = (webhook_url if webhook_url is not None else TELEGRAM_WEBHOOK_URL).strip()
+        self._webhook_secret = (webhook_secret if webhook_secret is not None else TELEGRAM_WEBHOOK_SECRET).strip()
         self._polling_timeout = max(5, int(polling_timeout))
         self._init_max_attempts = max(1, int(init_max_attempts))
         self._initialized = False
         self._polling_active = False
+        self._webhook_ready = False
+        self._dedup_max_size = max(10, int(dedup_max_size))
+        self._seen_update_ids: set[int] = set()
+        self._seen_update_order: deque[int] = deque()
+        self._pending_updates: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=max(1, int(pending_queue_max_size))
+        )
 
         # Pool dédié aux appels API et notifications sortantes (send_message, edit_message, get_me)
         self._request = HTTPXRequest(
@@ -97,6 +119,14 @@ class TelegramBot:
         return self._initialized
 
     @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
+    def is_webhook_ready(self) -> bool:
+        return self._webhook_ready
+
+    @property
     def is_polling(self) -> bool:
         return bool(
             self._polling_active
@@ -104,13 +134,99 @@ class TelegramBot:
             and self.application.updater.running
         )
 
+    def _is_duplicate_update(self, update_id: int | None) -> bool:
+        if update_id is None:
+            return False
+        if update_id in self._seen_update_ids:
+            return True
+        if len(self._seen_update_order) >= self._dedup_max_size:
+            oldest = self._seen_update_order.popleft()
+            self._seen_update_ids.discard(oldest)
+        self._seen_update_order.append(update_id)
+        self._seen_update_ids.add(update_id)
+        return False
+
+    async def process_webhook_update(self, payload: dict[str, Any]) -> bool:
+        """Traite une update JSON Telegram via l'Application existante."""
+        if not isinstance(payload, dict):
+            return False
+        update = Update.de_json(payload, self.bot)
+        if update is None:
+            return False
+        await self.application.process_update(update)
+        return True
+
+    async def enqueue_webhook_update(self, payload: dict[str, Any]) -> str:
+        """
+        Reçoit une update webhook déjà authentifiée :
+        - 'duplicate' : update_id déjà vu (répondre 200 OK).
+        - 'processed' : traitée immédiatement.
+        - 'queued'    : mise en file bornée pendant STARTING (répondre 200 OK).
+        - 'queue_full': file saturée (répondre 503 pour retry Telegram).
+        """
+        raw_uid = payload.get("update_id") if isinstance(payload, dict) else None
+        update_id: int | None = raw_uid if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) else None
+        if self._is_duplicate_update(update_id):
+            logger.debug("Telegram webhook update dupliquée ignorée (update_id=%s).", update_id)
+            return "duplicate"
+
+        if self._webhook_ready and self._initialized and self.application.running:
+            await self.process_webhook_update(payload)
+            return "processed"
+
+        try:
+            self._pending_updates.put_nowait(payload)
+            return "queued"
+        except asyncio.QueueFull:
+            # Libère l'update_id pour permettre un retry ultérieur par Telegram.
+            if update_id is not None:
+                self._seen_update_ids.discard(update_id)
+                try:
+                    self._seen_update_order.remove(update_id)
+                except ValueError:
+                    pass
+            logger.warning("Telegram webhook queue saturée : retour 503 demandé pour retry.")
+            return "queue_full"
+
+    async def drain_pending_updates(self) -> int:
+        """Traite dans l'ordre FIFO les updates mises en file pendant STARTING."""
+        processed = 0
+        while not self._pending_updates.empty():
+            payload = self._pending_updates.get_nowait()
+            try:
+                await self.process_webhook_update(payload)
+                processed += 1
+            except Exception as exc:
+                logger.error("Erreur lors du traitement d'une update en file : %s", exc, exc_info=True)
+            finally:
+                self._pending_updates.task_done()
+        return processed
+
     async def start(
         self,
     ) -> None:
         """
-        Démarre le bot Telegram et lance l'écoute des messages (polling)
-        avec gestion bornée des timeouts et nouvelles tentatives contrôlées.
+        Démarre le bot Telegram en mode `polling` (défaut local) ou `webhook` (Render Free).
+        En mode webhook, ne lance pas `start_polling()` et valide URL + secret avant tout enregistrement.
         """
+        if self._mode == "webhook":
+            validate_telegram_webhook_config(
+                mode=self._mode,
+                webhook_url=self._webhook_url,
+                webhook_secret=self._webhook_secret,
+            )
+
+        if self._initialized and self.application.running:
+            if self._mode == "webhook" and not self._webhook_ready:
+                await self.bot.set_webhook(
+                    url=self._webhook_url,
+                    secret_token=self._webhook_secret,
+                    drop_pending_updates=False,
+                )
+                self._webhook_ready = True
+                await self.drain_pending_updates()
+            return
+
         last_exc: Exception | None = None
         for attempt in range(1, self._init_max_attempts + 1):
             try:
@@ -142,6 +258,30 @@ class TelegramBot:
 
         if not self.application.running:
             await asyncio.wait_for(self.application.start(), timeout=15.0)
+
+        if self._mode == "webhook":
+            try:
+                await asyncio.wait_for(
+                    self.bot.set_webhook(
+                        url=self._webhook_url,
+                        secret_token=self._webhook_secret,
+                        drop_pending_updates=False,
+                    ),
+                    timeout=30.0,
+                )
+                self._webhook_ready = True
+                drained = await self.drain_pending_updates()
+                logger.info(
+                    "Telegram webhook enregistré (updates drainées=%d).",
+                    drained,
+                )
+            except (TimedOut, NetworkError, asyncio.TimeoutError) as exc:
+                self._webhook_ready = False
+                logger.error(
+                    "Échec d'enregistrement du webhook Telegram : %s",
+                    type(exc).__name__,
+                )
+            return
 
         if self.application.updater is not None and not self.application.updater.running:
             try:
@@ -201,6 +341,9 @@ class TelegramBot:
             logger.warning("Erreur lors du shutdown de Telegram Application : %s", exc)
         finally:
             self._initialized = False
+            self._webhook_ready = False
+            # IMPORTANT : ne jamais appeler delete_webhook() en mode webhook,
+            # sinon Render Free ne pourra plus recevoir de requête Telegram pour se réveiller.
 
 
     async def get_me(

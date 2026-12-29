@@ -55,7 +55,9 @@ async def test_health_server_binds_0000_serves_200_and_stops_cleanly() -> None:
         code_health, body_health = await _http_get("127.0.0.1", srv.port, "/health")
         assert code_health == 200
         data_health = json.loads(body_health)
-        assert data_health == {"status": "alive", "process": "running"}
+        assert data_health["status"] == "alive"
+        assert data_health["process"] == "running"
+        assert data_health["state"] == "RUNNING"
 
         code_404, _ = await _http_get("127.0.0.1", srv.port, "/unknown")
         assert code_404 == 404

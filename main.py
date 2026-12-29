@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
+import hmac
 import json
 import os
 import signal
@@ -33,9 +34,13 @@ from config.settings import (
     PAPER_SQLITE_PATH,
     SLOT_CONFIG_SQLITE_BUSY_TIMEOUT_MS,
     SLOT_CONFIG_SQLITE_PATH,
+    TELEGRAM_MODE,
+    TELEGRAM_WEBHOOK_SECRET,
+    TELEGRAM_WEBHOOK_URL,
     TRADING_ENVIRONMENT,
     TRADING_STATE_SQLITE_BUSY_TIMEOUT_MS,
     TRADING_STATE_SQLITE_PATH,
+    validate_telegram_webhook_config,
 )
 from config.trading_mode import TradingEnvironment
 from market.advanced_persistence import AdvancedPersistenceWorker
@@ -106,6 +111,40 @@ async def main() -> None:
     logger.info(
         "===== Démarrage du Trading Bot MVP ====="
     )
+
+    # État explicite du service (STARTING -> READY / DEGRADED -> STOPPING)
+    service_state: dict[str, str] = {"value": "STARTING"}
+    telegram_bot: TelegramBot | None = None
+    health_server: _MinimalHealthServer | None = None
+
+    if TELEGRAM_MODE == "webhook":
+        validate_telegram_webhook_config(
+            mode=TELEGRAM_MODE,
+            webhook_url=TELEGRAM_WEBHOOK_URL,
+            webhook_secret=TELEGRAM_WEBHOOK_SECRET,
+        )
+
+    # 0. Démarrage PRIORITAIRE du serveur HTTP sur $PORT (Render Free)
+    raw_port = os.environ.get("PORT", "").strip()
+    if raw_port:
+        health_port = _parse_render_port(raw_port)
+
+        async def _dispatch_webhook(update_payload: dict[str, Any]) -> str:
+            if telegram_bot is None:
+                return "queue_full"
+            return await telegram_bot.enqueue_webhook_update(update_payload)
+
+        health_server = await _start_health_server(
+            port=health_port,
+            host="0.0.0.0",
+            webhook_handler=_dispatch_webhook if TELEGRAM_MODE == "webhook" else None,
+            webhook_secret=TELEGRAM_WEBHOOK_SECRET if TELEGRAM_MODE == "webhook" else None,
+            state_getter=lambda: service_state["value"],
+        )
+        logger.info(
+            f"Serveur HTTP démarré sur http://0.0.0.0:{health_port} "
+            f"(mode={TELEGRAM_MODE}, state={service_state['value']})."
+        )
 
     # ==========================================================
     # 1. STORAGE (100% SQLite WAL Local)
@@ -498,15 +537,14 @@ async def main() -> None:
     logger.info("Démarrage de Telegram...")
     await telegram_bot.start()
 
-    health_server: _MinimalHealthServer | None = None
-    raw_port = os.environ.get("PORT", "").strip()
-    if raw_port:
-        health_port = _parse_render_port(raw_port)
-        health_server = await _start_health_server(port=health_port, host="0.0.0.0")
-        logger.info(f"Serveur HTTP de santé démarré sur http://0.0.0.0:{health_port} (/ et /health).")
+    if TELEGRAM_MODE == "webhook" and not telegram_bot.is_webhook_ready:
+        service_state["value"] = "DEGRADED"
+        logger.warning("Service démarré en mode DEGRADED (webhook Telegram non prêt).")
+    else:
+        service_state["value"] = "READY"
 
     logger.info(
-        "===== Trading Bot MVP opérationnel et en écoute ====="
+        f"===== Trading Bot MVP opérationnel et en écoute (state={service_state['value']}) ====="
     )
 
     stop_event = asyncio.Event()
@@ -520,6 +558,7 @@ async def main() -> None:
     finally:
         if not shutdown_done:
             shutdown_done = True
+            service_state["value"] = "STOPPING"
             logger.info("Arrêt des services...")
             shutdown_steps: list[tuple[str, Any, str]] = [
                 ("Arrêt du serveur HTTP de santé", health_server, "stop"),
@@ -622,12 +661,51 @@ class _MinimalHealthServer:
         await self._server.wait_closed()
 
 
+_MAX_WEBHOOK_BODY_BYTES = 1_048_576  # 1 Mio
+
+
 async def _start_health_server(
     *,
     port: int,
     host: str = "0.0.0.0",
+    webhook_handler: Any | None = None,
+    webhook_secret: str | None = None,
+    state_getter: Any | None = None,
+    max_body_bytes: int = _MAX_WEBHOOK_BODY_BYTES,
 ) -> _MinimalHealthServer:
-    """Démarre un endpoint HTTP non bloquant répondant 200 OK sur `/` et `/health`."""
+    """
+    Démarre un serveur HTTP non bloquant (stdlib `asyncio.start_server`) :
+    - GET /        -> 200 OK
+    - GET /health  -> 200 OK
+    - POST /telegram/webhook -> validation secret HMAC + taille <= 1 Mio + JSON -> dispatch
+    """
+
+    def _current_state() -> str:
+        if callable(state_getter):
+            try:
+                return str(state_getter())
+            except Exception:
+                return "UNKNOWN"
+        return "RUNNING"
+
+    async def _send_json(
+        writer: asyncio.StreamWriter,
+        status_line: str,
+        payload: dict[str, Any],
+        *,
+        method: str = "GET",
+    ) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        response_head = (
+            f"{status_line}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(response_head)
+        if method != "HEAD":
+            writer.write(body)
+        await writer.drain()
 
     async def _handle_client(
         reader: asyncio.StreamReader,
@@ -641,33 +719,132 @@ async def _start_health_server(
             method = parts[0].upper() if len(parts) >= 1 else "GET"
             raw_path = parts[1].split("?", 1)[0] if len(parts) >= 2 else "/"
 
-            # Consomme les headers restants sans bloquer.
+            headers: dict[str, str] = {}
             while True:
                 line = await asyncio.wait_for(reader.readline(), timeout=2.0)
                 if not line or line in (b"\r\n", b"\n"):
                     break
+                decoded = line.decode("latin-1", errors="replace").strip()
+                if ":" in decoded:
+                    k, v = decoded.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
 
-            if raw_path == "/":
-                status_line = "HTTP/1.1 200 OK"
-                payload = {"status": "ok", "service": "mini-stark"}
-            elif raw_path == "/health":
-                status_line = "HTTP/1.1 200 OK"
-                payload = {"status": "alive", "process": "running"}
+            if method in ("GET", "HEAD") and raw_path == "/":
+                await _send_json(
+                    writer,
+                    "HTTP/1.1 200 OK",
+                    {"status": "ok", "service": "mini-stark", "state": _current_state()},
+                    method=method,
+                )
+            elif method in ("GET", "HEAD") and raw_path == "/health":
+                await _send_json(
+                    writer,
+                    "HTTP/1.1 200 OK",
+                    {"status": "alive", "process": "running", "state": _current_state()},
+                    method=method,
+                )
+            elif method == "POST" and raw_path == "/telegram/webhook":
+                if webhook_handler is None:
+                    await _send_json(
+                        writer,
+                        "HTTP/1.1 404 Not Found",
+                        {"status": "webhook_disabled"},
+                    )
+                    return
+
+                expected_secret = str(webhook_secret or "").strip()
+                provided_secret = headers.get("x-telegram-bot-api-secret-token", "").strip()
+                if not expected_secret or not hmac.compare_digest(provided_secret, expected_secret):
+                    await _send_json(
+                        writer,
+                        "HTTP/1.1 403 Forbidden",
+                        {"status": "forbidden"},
+                    )
+                    return
+
+                raw_len = headers.get("content-length")
+                if raw_len is not None:
+                    try:
+                        content_len = int(raw_len)
+                    except ValueError:
+                        await _send_json(
+                            writer,
+                            "HTTP/1.1 400 Bad Request",
+                            {"status": "invalid_content_length"},
+                        )
+                        return
+                    if content_len < 0:
+                        await _send_json(
+                            writer,
+                            "HTTP/1.1 400 Bad Request",
+                            {"status": "invalid_content_length"},
+                        )
+                        return
+                    if content_len > max_body_bytes:
+                        await _send_json(
+                            writer,
+                            "HTTP/1.1 413 Payload Too Large",
+                            {"status": "payload_too_large"},
+                        )
+                        return
+                    raw_body = await asyncio.wait_for(reader.readexactly(content_len), timeout=5.0)
+                else:
+                    raw_body = await asyncio.wait_for(reader.read(max_body_bytes + 1), timeout=5.0)
+                    if len(raw_body) > max_body_bytes:
+                        await _send_json(
+                            writer,
+                            "HTTP/1.1 413 Payload Too Large",
+                            {"status": "payload_too_large"},
+                        )
+                        return
+
+                try:
+                    data = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    await _send_json(
+                        writer,
+                        "HTTP/1.1 400 Bad Request",
+                        {"status": "invalid_json"},
+                    )
+                    return
+
+                if not isinstance(data, dict):
+                    await _send_json(
+                        writer,
+                        "HTTP/1.1 400 Bad Request",
+                        {"status": "invalid_payload"},
+                    )
+                    return
+
+                try:
+                    outcome = await webhook_handler(data)
+                except Exception:
+                    await _send_json(
+                        writer,
+                        "HTTP/1.1 500 Internal Server Error",
+                        {"status": "error"},
+                    )
+                    return
+
+                if outcome == "queue_full":
+                    await _send_json(
+                        writer,
+                        "HTTP/1.1 503 Service Unavailable",
+                        {"status": "retry_later"},
+                    )
+                else:
+                    await _send_json(
+                        writer,
+                        "HTTP/1.1 200 OK",
+                        {"status": "ok", "outcome": str(outcome)},
+                    )
             else:
-                status_line = "HTTP/1.1 404 Not Found"
-                payload = {"status": "not_found"}
-
-            body = json.dumps(payload).encode("utf-8")
-            response_head = (
-                f"{status_line}\r\n"
-                "Content-Type: application/json\r\n"
-                f"Content-Length: {len(body)}\r\n"
-                "Connection: close\r\n\r\n"
-            ).encode("ascii")
-            writer.write(response_head)
-            if method != "HEAD":
-                writer.write(body)
-            await writer.drain()
+                await _send_json(
+                    writer,
+                    "HTTP/1.1 404 Not Found",
+                    {"status": "not_found"},
+                    method=method,
+                )
         except Exception:
             pass
         finally:

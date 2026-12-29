@@ -177,6 +177,46 @@ TRADING_STATE_SQLITE_BUSY_TIMEOUT_MS: int = int(os.environ.get("TRADING_STATE_SQ
 TELEGRAM_BOT_TOKEN: str = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID: str = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
+SUPPORTED_TELEGRAM_MODES: tuple[str, ...] = ("polling", "webhook")
+
+
+def resolve_telegram_mode(raw: str | None = None) -> str:
+    """Résout le mode Telegram ('polling' par défaut ou 'webhook' pour Render Free)."""
+    value = (
+        raw if raw is not None else os.environ.get("TELEGRAM_MODE", "polling")
+    ).strip().lower()
+    if value not in SUPPORTED_TELEGRAM_MODES:
+        raise ValueError(
+            f"TELEGRAM_MODE invalide '{value}' : attendu l'un de {SUPPORTED_TELEGRAM_MODES}."
+        )
+    return value
+
+
+def validate_telegram_webhook_config(
+    *,
+    mode: str,
+    webhook_url: str,
+    webhook_secret: str,
+) -> None:
+    """Valide strictement la configuration webhook sans jamais afficher le secret."""
+    if mode != "webhook":
+        return
+    clean_url = str(webhook_url or "").strip()
+    if not clean_url.startswith("https://") or len(clean_url) <= len("https://"):
+        raise ValueError(
+            "TELEGRAM_WEBHOOK_URL invalide : une URL HTTPS complète est obligatoire en mode webhook."
+        )
+    clean_secret = str(webhook_secret or "").strip()
+    if not clean_secret or len(clean_secret) < 16:
+        raise ValueError(
+            "TELEGRAM_WEBHOOK_SECRET invalide ou manquant : un secret d'au moins 16 caractères est obligatoire en mode webhook."
+        )
+
+
+TELEGRAM_MODE: str = resolve_telegram_mode()
+TELEGRAM_WEBHOOK_URL: str = os.environ.get("TELEGRAM_WEBHOOK_URL", "").strip()
+TELEGRAM_WEBHOOK_SECRET: str = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+
 
 # ==========================================================
 # MARKET DATA PROVIDER (OKX_PYTHON)

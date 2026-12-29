@@ -1174,18 +1174,27 @@ class DashboardManager:
                 markup = TelegramMenus.capital_menu(view_mode="all")
                 await self._safe_edit_message(query, text=text, parse_mode="HTML", reply_markup=markup)
 
-        # 10. Streams
+        # 10. Streams / État du service
         elif data == "dash_streams":
             await query.answer()
-            # Affichage de l'état des flux WebSockets
             lines = [
-                "📡 <b>ÉTAT DES FLUX WEBSOCKET</b>",
+                "🔄 <b>ÉTAT DU SERVICE & DES FLUX OKX</b>",
                 "━━━━━━━━━━━━━━━━━━━━",
+                "• État service : <b>ACTIF</b> (🔒 LIVE verrouillé)",
+                "• Telegram : 🟢 Connecté",
             ]
-            spot_conn = getattr(self._spot_ws, "is_connected", True) if self._spot_ws else False
-            fut_conn = getattr(self._futures_ws, "is_connected", True) if self._futures_ws else False
+            spot_conn = getattr(self._spot_ws, "is_connected", False) if self._spot_ws else False
+            fut_conn = getattr(self._futures_ws, "is_connected", False) if self._futures_ws else False
+            last_candle = (
+                getattr(self._futures_ws, "last_candle_received_at", None)
+                or getattr(self._spot_ws, "last_candle_received_at", None)
+            )
             lines.append(f"• WS OKX Spot : {'🟢 Connecté' if spot_conn else '🔴 Déconnecté'}")
             lines.append(f"• WS OKX Futures : {'🟢 Connecté' if fut_conn else '🔴 Déconnecté'}")
+            if last_candle:
+                lines.append(f"• Dernière bougie : <code>{last_candle}</code>")
+            if not spot_conn or not fut_conn:
+                lines.append("• ⚠️ Flux interrompu ou en reconnexion.")
             text = "\n".join(lines)
             markup = TelegramMenus.back_to_dashboard_menu()
             await self._safe_edit_message(query, text=text, parse_mode="HTML", reply_markup=markup)
