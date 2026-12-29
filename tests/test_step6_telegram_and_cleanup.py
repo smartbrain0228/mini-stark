@@ -342,6 +342,7 @@ async def test_step6_14_offline_main_startup_and_shutdown(tmp_path: Path) -> Non
         patch.object(main_mod, "TRADING_STATE_SQLITE_PATH", str(tmp_path / "trading_state.db")),
         patch.object(main_mod, "PAPER_SQLITE_PATH", str(tmp_path / "paper_trading.db")),
         patch.object(main_mod, "SLOT_CONFIG_SQLITE_PATH", str(tmp_path / "slot_configs.db")),
+        patch.object(main_mod, "ADVANCED_SQLITE_PATH", str(tmp_path / "advanced_market.db")),
         patch.object(main_mod.OkxPythonMarketDataClient, "start", new=AsyncMock()),
         patch.object(main_mod.OkxPythonMarketDataClient, "stop", new=AsyncMock()),
         patch.object(main_mod.OkxPythonMarketDataClient, "sync_ticker_subscriptions", new=AsyncMock()),

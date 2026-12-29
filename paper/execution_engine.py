@@ -107,6 +107,7 @@ class PaperExecutionEngine:
         symbol: str,
         slot_ids: set[str] | None = None,
         history_candles: Sequence[Candle] | None = None,
+        timeframe: str | None = None,
     ) -> list[str]:
         """Traite une candle fermée : fill d'abord, puis évaluation TP/SL partagée sur positions antérieures."""
         closed_slot_ids: list[str] = []
@@ -155,6 +156,7 @@ class PaperExecutionEngine:
                     initial_stop_loss=position.initial_stop_loss,
                     is_be_reached=bool(position.is_be_reached),
                     last_swing_sl=position.last_swing_sl,
+                    timeframe=timeframe,
                 )
 
                 if decision.should_close and decision.exit_reason is not None and decision.exit_price is not None:
@@ -198,7 +200,7 @@ class PaperExecutionEngine:
         if order.status is not VirtualOrderStatus.PENDING:
             return None
         entry_fee = fee(price=order.requested_price, quantity=order.quantity, rate=self._entry_fee_rate)
-        balance = self._repository.balance()
+        balance = self._repository.balance(order.slot_id)
         if balance.available_balance is None or balance.available_balance < order.reserved_margin + entry_fee:
             return None
 
@@ -258,7 +260,7 @@ class PaperExecutionEngine:
         gross = self._gross_pnl(position, exit_price)
         exit_fee = fee(price=exit_price, quantity=position.quantity, rate=self._exit_fee_rate)
 
-        balance = self._repository.balance()
+        balance = self._repository.balance(position.slot_id)
         prev_status = position.status
         prev_closed_at = position.closed_at
         prev_exit_price = position.exit_price
@@ -329,14 +331,14 @@ class PaperExecutionEngine:
             idempotency_key=idempotency_key,
         )
 
-    def get_available_balance(self) -> Decimal:
-        """Retourne le solde virtuel actuellement disponible pour de nouvelles marges."""
-        bal = self._repository.balance()
+    def get_available_balance(self, slot_id: str | None = None) -> Decimal:
+        """Retourne le solde virtuel disponible (par slot si configuré, sinon compte historique)."""
+        bal = self._repository.balance(slot_id)
         return bal.available_balance if bal.available_balance is not None else Decimal("0")
 
-    def get_balance(self) -> VirtualBalance:
-        """Retourne la balance Paper globale."""
-        return self._repository.balance()
+    def get_balance(self, slot_id: str | None = None) -> VirtualBalance:
+        """Retourne la balance Paper (par slot si configuré, sinon compte historique)."""
+        return self._repository.balance(slot_id)
 
     def recover(self):
         """Expose l'état Paper ; aucune synchronisation Bybit n'est possible ici."""

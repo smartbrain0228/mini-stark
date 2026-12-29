@@ -228,16 +228,29 @@ class ExecutionEngine:
                     return False
 
             # ==========================================================
-            # 3. Validation et calcul du risque (RiskManager — inchangé)
+            # 3. Validation et dimensionnement commun (compute_dynamic_sizing)
             # ==========================================================
             if not self._risk.validate(trade_plan=trade_plan):
                 return False
 
-            quantity, applied_leverage = self._risk.calculate_quantity(
+            from risk_management.dynamic_sizing import compute_sizing_for_slot
+
+            sizing_res = compute_sizing_for_slot(
                 slot_config=slot_config,
                 trade_plan=trade_plan,
-                account_balance=account_balance,
+                available_balance=account_balance,
             )
+            if not sizing_res.accepted:
+                logger.warning(
+                    "[%s][%s] Trade OKX Demo refusé par dynamic_sizing : %s",
+                    slot.slot_id,
+                    symbol,
+                    sizing_res.rejection_reason,
+                )
+                return False
+
+            quantity = sizing_res.quantity
+            applied_leverage = sizing_res.applied_leverage
 
             # Garde SQLite post-redémarrage : empêche toute double soumission si un ordre est actif/UNKNOWN
             if hasattr(adapter, "has_active_order_for_slot") and await adapter.has_active_order_for_slot(
@@ -748,6 +761,7 @@ class ExecutionEngine:
         slot: Slot | str | None = None,
         candles: list | None = None,
         trade: Trade | None = None,
+        timeframe: str | None = None,
     ) -> None:
         """
         Gère les positions DEMO ouvertes sur clôture de bougie :
@@ -793,6 +807,7 @@ class ExecutionEngine:
                 trade=t,
                 candles=trade_candles,
                 config=config,
+                timeframe=timeframe,
             )
 
             if not closed:

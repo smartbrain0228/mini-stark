@@ -48,6 +48,7 @@ class SlotConfig:
     tp_sl_mode: str = "DYNAMIC"
     break_even_enabled: bool = DYNAMIC_STOP_LOSS_ENABLED
     trailing_stop_enabled: bool = DYNAMIC_STOP_LOSS_ENABLED
+    paper_initial_capital: float | None = None
 
     def __init__(
         self,
@@ -69,6 +70,7 @@ class SlotConfig:
         tp_sl_mode: str | None = None,
         break_even_enabled: bool | None = None,
         trailing_stop_enabled: bool | None = None,
+        paper_initial_capital: float | None = None,
     ) -> None:
         resolved_mode = (
             str(tp_sl_mode).strip().upper()
@@ -117,6 +119,7 @@ class SlotConfig:
         object.__setattr__(self, "dynamic_take_profit_enabled", resolved_dyn_tp)
         object.__setattr__(self, "stop_loss_monitor_timeframe", stop_loss_monitor_timeframe)
         object.__setattr__(self, "take_profit_monitor_timeframe", take_profit_monitor_timeframe)
+        object.__setattr__(self, "paper_initial_capital", paper_initial_capital)
 
         # Priorité de configuration des timeframes :
         # 1. timeframe_roles explicitement fourni
@@ -175,6 +178,13 @@ class SlotConfig:
             self.take_profit_monitor_timeframe,
             "take_profit_monitor_timeframe",
         )
+        if self.paper_initial_capital is not None:
+            if isinstance(self.paper_initial_capital, bool) or not isinstance(
+                self.paper_initial_capital, (int, float)
+            ):
+                raise TypeError("paper_initial_capital doit être numérique (int ou float).")
+            if self.paper_initial_capital <= 0:
+                raise ValueError("paper_initial_capital doit être strictement positif.")
         self._enforce_tp_sl_invariant()
 
     def __setattr__(
@@ -251,6 +261,8 @@ class SlotConfig:
             enable_break_even=bool(self.break_even_enabled),
             enable_trailing_stop=bool(self.trailing_stop_enabled),
             enable_dynamic_tp=bool(self.dynamic_take_profit_enabled),
+            stop_loss_monitor_timeframe=self.stop_loss_monitor_timeframe,
+            take_profit_monitor_timeframe=self.take_profit_monitor_timeframe,
         )
 
     def _enforce_tp_sl_invariant(self) -> None:

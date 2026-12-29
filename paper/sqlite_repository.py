@@ -95,6 +95,7 @@ class SqlitePaperRepository:
     ) -> None:
         self._initial_balance = balance
         self._balance = balance
+        self._slot_balances: dict[str, VirtualBalance] = {}
         self._sqlite_path = sqlite_path
         self._busy_timeout_ms = max(500, int(busy_timeout_ms))
 
@@ -517,10 +518,28 @@ class SqlitePaperRepository:
             )
             loaded_positions[pos.id] = pos
 
+        # Chargement des comptes isolés par slot (paper:<slot_id>) sans toucher à paper-main
+        loaded_slot_balances: dict[str, VirtualBalance] = {}
+        for row in conn.execute("SELECT * FROM paper_balances WHERE account_id LIKE 'paper:%'").fetchall():
+            acc = str(row["account_id"])
+            sid = acc.split("paper:", 1)[1]
+            if not sid:
+                continue
+            loaded_slot_balances[sid] = VirtualBalance(
+                account_id=acc,
+                initial_balance=Decimal(str(row["initial_balance"])),
+                reserved_margin=Decimal(str(row["reserved_margin"])),
+                realized_pnl=Decimal(str(row["realized_pnl"])),
+                fees=Decimal(str(row["fees"])),
+                version=int(row["version"]),
+                updated_at=_iso_to_dt(row["updated_at"]) or datetime.now(timezone.utc),
+            )
+
         # Vérification stricte des invariants (règle absolue Lot E2)
-        self._verify_restored_invariants(loaded_balance, loaded_orders, loaded_positions)
+        self._verify_restored_invariants(loaded_balance, loaded_orders, loaded_positions, loaded_slot_balances)
 
         self._balance = loaded_balance
+        self._slot_balances = loaded_slot_balances
         self._orders = loaded_orders
         self._orders_by_key = loaded_orders_by_key
         self._positions = loaded_positions
@@ -530,7 +549,9 @@ class SqlitePaperRepository:
         balance: VirtualBalance,
         orders: dict[str, VirtualOrder],
         positions: dict[str, VirtualPosition],
+        slot_balances: dict[str, VirtualBalance] | None = None,
     ) -> None:
+        slot_bals = slot_balances or {}
         pos_by_order_id = {p.order_id: p for p in positions.values()}
 
         # 1. Toute position OPEN doit correspondre à un ordre FILLED
@@ -558,9 +579,36 @@ class SqlitePaperRepository:
                     f"Ordre FILLED sans VirtualPosition : order_id={order.id}, symbol={order.symbol}"
                 )
 
-        # 3. Cohérence exacte de la marge réservée avec les positions OPEN
+        # 3. Cohérence exacte de la marge réservée (par slot isolé & global pour paper-main)
+        for sid, sbal in slot_bals.items():
+            expected_slot_margin = sum(
+                (
+                    p.margin
+                    for p in positions.values()
+                    if p.status == VirtualPositionStatus.OPEN and p.slot_id == sid
+                ),
+                Decimal("0"),
+            )
+            if sbal.reserved_margin != expected_slot_margin:
+                self._trip_quarantine(
+                    f"Incohérence marge réservée slot '{sid}' : {sbal.reserved_margin} != {expected_slot_margin}"
+                )
+            expected_slot_equity = sbal.initial_balance + sbal.realized_pnl - sbal.fees
+            if sbal.equity != expected_slot_equity:
+                self._trip_quarantine(
+                    f"Incohérence equity slot '{sid}' : {sbal.equity} != {expected_slot_equity}"
+                )
+            if sbal.available_balance is None or sbal.available_balance < Decimal("0"):
+                self._trip_quarantine(
+                    f"Solde disponible négatif slot '{sid}' : {sbal.available_balance}"
+                )
+
         expected_margin = sum(
-            (p.margin for p in positions.values() if p.status == VirtualPositionStatus.OPEN),
+            (
+                p.margin
+                for p in positions.values()
+                if p.status == VirtualPositionStatus.OPEN and p.slot_id not in slot_bals
+            ),
             Decimal("0"),
         )
         if balance.reserved_margin != expected_margin:
@@ -617,7 +665,65 @@ class SqlitePaperRepository:
     # Interface compatible InMemoryPaperRepository (lectures O(1))
     # ==========================================================
 
-    def balance(self) -> VirtualBalance:
+    def _configure_slot_balance_sync(self, slot_id: str, initial_balance: Decimal) -> VirtualBalance:
+        conn = self._require_conn()
+        account_id = f"paper:{slot_id}"
+        row = conn.execute(
+            "SELECT * FROM paper_balances WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        if row is not None:
+            return VirtualBalance(
+                account_id=account_id,
+                initial_balance=Decimal(str(row["initial_balance"])),
+                reserved_margin=Decimal(str(row["reserved_margin"])),
+                realized_pnl=Decimal(str(row["realized_pnl"])),
+                fees=Decimal(str(row["fees"])),
+                version=int(row["version"]),
+                updated_at=_iso_to_dt(row["updated_at"]) or datetime.now(timezone.utc),
+            )
+        bal = VirtualBalance(initial_balance=initial_balance, account_id=account_id)
+        try:
+            conn.execute("BEGIN")
+            conn.execute(
+                """
+                INSERT INTO paper_balances (
+                    account_id, initial_balance, reserved_margin, realized_pnl, fees, version, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    bal.account_id,
+                    str(bal.initial_balance),
+                    str(bal.reserved_margin),
+                    str(bal.realized_pnl),
+                    str(bal.fees),
+                    int(bal.version),
+                    _dt_to_iso(bal.updated_at),
+                ),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return bal
+
+    async def configure_slot_balance_async(self, slot_id: str, initial_balance: Decimal | float | str) -> VirtualBalance:
+        """Crée un compte virtuel isolé `paper:<slot_id>` dans SQLite sans toucher à `paper-main`."""
+        self._require_not_quarantined()
+        if slot_id in self._slot_balances:
+            return self._slot_balances[slot_id]
+        init_dec = Decimal(str(initial_balance))
+        if init_dec <= Decimal("0"):
+            raise ValueError("Le capital initial du slot Paper doit être strictement positif.")
+        await self.initialize()
+        async with self._db_lock:
+            bal = await self._run_db(self._configure_slot_balance_sync, slot_id, init_dec)
+        self._slot_balances[slot_id] = bal
+        return bal
+
+    def balance(self, slot_id: str | None = None) -> VirtualBalance:
+        if slot_id is not None and slot_id in self._slot_balances:
+            return self._slot_balances[slot_id]
         return self._balance
 
     def create_order_if_absent(self, order: VirtualOrder) -> tuple[VirtualOrder, bool]:

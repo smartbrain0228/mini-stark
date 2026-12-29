@@ -150,6 +150,8 @@ class TpSlPolicySnapshot:
     trailing_pivot_window: int = 2
     low_volatility_threshold: Decimal = Decimal("0.8")
     low_volatility_move_ratio: Decimal = Decimal("0.005")
+    stop_loss_monitor_timeframe: str | None = None
+    take_profit_monitor_timeframe: str | None = None
     schema_version: int = 1
 
     def __post_init__(self) -> None:
@@ -167,10 +169,24 @@ class TpSlPolicySnapshot:
                 "Configuration incohérente : aucun mécanisme dynamique ne peut être activé en mode FIXED."
             )
 
+        # Règle métier : Dynamic TP activé implique automatiquement Dynamic SL activé
+        # (Break-Even activé au minimum, tout en préservant l'indépendance du Trailing Stop).
+        if self.enable_dynamic_tp and not self.enable_break_even and not self.enable_trailing_stop:
+            object.__setattr__(self, "enable_break_even", True)
+
         if self.enable_trailing_stop and not self.enable_break_even:
             raise ValueError(
                 "Configuration incohérente : le Trailing Stop exige l'activation du Break-Even."
             )
+
+        for tf_field in ("stop_loss_monitor_timeframe", "take_profit_monitor_timeframe"):
+            raw_tf = getattr(self, tf_field)
+            if raw_tf is None:
+                continue
+            if not isinstance(raw_tf, str):
+                raise ValueError(f"{tf_field} doit être une chaîne de caractères ou None.")
+            cleaned_tf = raw_tf.strip().lower()
+            object.__setattr__(self, tf_field, cleaned_tf or None)
 
         _require_decimal(
             self.break_even_r_multiple,
@@ -216,6 +232,8 @@ class TpSlPolicySnapshot:
         trailing_pivot_window: int = 2,
         low_volatility_threshold: Decimal = Decimal("0.8"),
         low_volatility_move_ratio: Decimal = Decimal("0.005"),
+        stop_loss_monitor_timeframe: str | None = None,
+        take_profit_monitor_timeframe: str | None = None,
     ) -> TpSlPolicySnapshot:
         """Construit une politique DYNAMIC avec Dynamic TP désactivé par défaut (D1)."""
         return cls(
@@ -227,6 +245,8 @@ class TpSlPolicySnapshot:
             trailing_pivot_window=trailing_pivot_window,
             low_volatility_threshold=low_volatility_threshold,
             low_volatility_move_ratio=low_volatility_move_ratio,
+            stop_loss_monitor_timeframe=stop_loss_monitor_timeframe,
+            take_profit_monitor_timeframe=take_profit_monitor_timeframe,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -241,6 +261,8 @@ class TpSlPolicySnapshot:
             "trailing_pivot_window": self.trailing_pivot_window,
             "low_volatility_threshold": str(self.low_volatility_threshold),
             "low_volatility_move_ratio": str(self.low_volatility_move_ratio),
+            "stop_loss_monitor_timeframe": self.stop_loss_monitor_timeframe,
+            "take_profit_monitor_timeframe": self.take_profit_monitor_timeframe,
         }
 
     def to_json(self) -> str:
@@ -270,6 +292,8 @@ class TpSlPolicySnapshot:
                 data.get("low_volatility_move_ratio", "0.005"),
                 "low_volatility_move_ratio",
             ),
+            stop_loss_monitor_timeframe=data.get("stop_loss_monitor_timeframe"),
+            take_profit_monitor_timeframe=data.get("take_profit_monitor_timeframe"),
             schema_version=int(data.get("schema_version", 1)),
         )
 
@@ -332,6 +356,7 @@ class TpSlPolicyEvaluator:
         is_be_reached: bool = False,
         last_swing_sl: Decimal | None = None,
         timeframe_profile: Any | None = None,
+        timeframe: str | None = None,
     ) -> TpSlDecision:
         """
         Évalue la bougie la plus récente selon la politique figée de la position.
@@ -413,8 +438,21 @@ class TpSlPolicyEvaluator:
         trailing_triggered = False
         dynamic_tp_triggered = False
 
+        # Filtrage des timeframes de surveillance figés (n'affecte jamais la vérification de sortie).
+        normalized_tf = timeframe.strip().lower() if isinstance(timeframe, str) and timeframe.strip() else None
+        allow_dyn_sl = (
+            normalized_tf is None
+            or policy.stop_loss_monitor_timeframe is None
+            or normalized_tf == policy.stop_loss_monitor_timeframe
+        )
+        allow_dyn_tp = (
+            normalized_tf is None
+            or policy.take_profit_monitor_timeframe is None
+            or normalized_tf == policy.take_profit_monitor_timeframe
+        )
+
         # 3. Break-Even à +kR.
-        if policy.enable_break_even and not effective_be:
+        if allow_dyn_sl and policy.enable_break_even and not effective_be:
             be_candidate = TpSlPolicyEvaluator._compute_break_even(
                 side=normalized_side,
                 entry_price=entry_px,
@@ -430,7 +468,7 @@ class TpSlPolicyEvaluator:
                 be_triggered = True
 
         # 4. Trailing Stop SMC (uniquement après Break-Even).
-        if policy.enable_trailing_stop and effective_be:
+        if allow_dyn_sl and policy.enable_trailing_stop and effective_be:
             trailing_candidate = TpSlPolicyEvaluator._compute_trailing_stop(
                 side=normalized_side,
                 candles=candles,
@@ -447,7 +485,7 @@ class TpSlPolicyEvaluator:
                 trailing_triggered = True
 
         # 5. Dynamic Take Profit (opt-in indépendant, jamais de recul).
-        if policy.enable_dynamic_tp and len(candles) >= 3:
+        if allow_dyn_tp and policy.enable_dynamic_tp and len(candles) >= 3:
             tp_candidate = TpSlPolicyEvaluator._compute_dynamic_tp(
                 side=normalized_side,
                 entry_price=entry_px,

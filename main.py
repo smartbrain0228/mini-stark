@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
+import json
+import os
 import signal
 from typing import Any
 from dotenv import load_dotenv
@@ -204,6 +206,7 @@ async def main() -> None:
             sizing_adapter=okx_sizing_adapter,
             private_ws=okx_private_ws,
             default_td_mode=OKX_TD_MODE,
+            price_cache=price_cache,
         )
         await okx_adapter.initialize(refresh_instruments=True, start_private_ws=False)
         demo_gateway = okx_gateway
@@ -495,47 +498,211 @@ async def main() -> None:
     logger.info("Démarrage de Telegram...")
     await telegram_bot.start()
 
+    health_server: _MinimalHealthServer | None = None
+    raw_port = os.environ.get("PORT", "").strip()
+    if raw_port:
+        health_port = _parse_render_port(raw_port)
+        health_server = await _start_health_server(port=health_port, host="0.0.0.0")
+        logger.info(f"Serveur HTTP de santé démarré sur http://0.0.0.0:{health_port} (/ et /health).")
+
     logger.info(
         "===== Trading Bot MVP opérationnel et en écoute ====="
     )
 
     stop_event = asyncio.Event()
+    _register_shutdown_signals(stop_event, logger)
+    shutdown_done = False
 
     try:
         await stop_event.wait()
     except (asyncio.CancelledError, KeyboardInterrupt):
         logger.info("Signal d'arrêt reçu.")
     finally:
-        logger.info("Arrêt des services...")
-        await telegram_bot.stop()
-        if advanced_persistence_worker is not None:
-            logger.info("Arrêt du AdvancedPersistenceWorker...")
-            await advanced_persistence_worker.stop()
-        if market_data_client is not None:
-            logger.info("Arrêt du client natif de données OKX...")
-            await market_data_client.stop()
-        logger.info("Arrêt de MarketStrategyWorker...")
-        await market_strategy_worker.stop()
-        if isinstance(paper_repository, SqlitePaperRepository):
-            logger.info("Fermeture du SqlitePaperRepository...")
-            await paper_repository.close()
-        logger.info("Fermeture du SqliteSlotConfigRepository...")
-        await slot_config_repository.close()
-        logger.info("Fermeture du SignalRepository SQLite...")
-        await signal_repository.close()
-        logger.info("Fermeture du TradeRepository SQLite...")
-        await trade_repository.close()
-        if okx_adapter is not None:
-            logger.info("Fermeture de l'adaptateur OKX Demo et du WebSocket privé...")
-            await okx_adapter.close()
-        else:
-            if okx_private_ws is not None:
-                await okx_private_ws.stop()
-            if okx_lifecycle is not None:
-                await okx_lifecycle.close()
-            if okx_gateway is not None:
-                await okx_gateway.close()
-        logger.info("===== Arrêt propre du Trading Bot MVP terminé =====")
+        if not shutdown_done:
+            shutdown_done = True
+            logger.info("Arrêt des services...")
+            shutdown_steps: list[tuple[str, Any, str]] = [
+                ("Arrêt du serveur HTTP de santé", health_server, "stop"),
+                ("Arrêt de Telegram", telegram_bot, "stop"),
+                (
+                    "Arrêt du AdvancedPersistenceWorker",
+                    advanced_persistence_worker,
+                    "stop",
+                ),
+                (
+                    "Arrêt du client natif de données OKX",
+                    market_data_client,
+                    "stop",
+                ),
+                ("Arrêt de MarketStrategyWorker", market_strategy_worker, "stop"),
+                (
+                    "Fermeture du SqlitePaperRepository",
+                    paper_repository if isinstance(paper_repository, SqlitePaperRepository) else None,
+                    "close",
+                ),
+                ("Fermeture du SqliteSlotConfigRepository", slot_config_repository, "close"),
+                ("Fermeture du SignalRepository SQLite", signal_repository, "close"),
+                ("Fermeture du TradeRepository SQLite", trade_repository, "close"),
+            ]
+            if okx_adapter is not None:
+                shutdown_steps.append(
+                    ("Fermeture de l'adaptateur OKX Demo et du WebSocket privé", okx_adapter, "close")
+                )
+            else:
+                shutdown_steps.extend(
+                    [
+                        ("Arrêt du WebSocket privé OKX Demo", okx_private_ws, "stop"),
+                        ("Fermeture du service lifecycle OKX Demo", okx_lifecycle, "close"),
+                        ("Fermeture de la passerelle OKX Demo", okx_gateway, "close"),
+                    ]
+                )
+            await _safe_shutdown_sequence(shutdown_steps, logger)
+            logger.info("===== Arrêt propre du Trading Bot MVP terminé =====")
+
+
+async def _safe_shutdown_sequence(
+    steps: list[tuple[str, Any, str]],
+    logger: Any,
+) -> list[tuple[str, Exception]]:
+    """
+    Exécute séquentiellement les étapes d'arrêt/fermeture en isolant chaque erreur.
+    Évite les doubles fermetures sur un même objet et journalise chaque exception.
+    """
+    import inspect
+
+    closed_keys: set[tuple[int, str]] = set()
+    errors: list[tuple[str, Exception]] = []
+    for label, target, method_name in steps:
+        if target is None:
+            continue
+        key = (id(target), method_name)
+        if key in closed_keys:
+            continue
+        closed_keys.add(key)
+        method = getattr(target, method_name, None)
+        if method is None:
+            continue
+        try:
+            logger.info(f"{label}...")
+            result = method()
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:
+            errors.append((label, exc))
+            logger.error(f"Erreur pendant '{label}' : {exc}", exc_info=True)
+    return errors
+
+
+def _parse_render_port(raw_port: str) -> int:
+    """Valide le port TCP fourni par la variable d'environnement PORT."""
+    try:
+        port = int(str(raw_port).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Variable PORT invalide : {raw_port!r}") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Variable PORT hors plage [1, 65535] : {port}")
+    return port
+
+
+class _MinimalHealthServer:
+    """Serveur HTTP minimal stdlib (`asyncio.start_server`) pour Render Web Service."""
+
+    def __init__(self, server: asyncio.AbstractServer, host: str, port: int) -> None:
+        self._server = server
+        self.host = host
+        self.port = port
+        self._stopped = False
+
+    async def stop(self) -> None:
+        """Arrête proprement le serveur HTTP une seule fois."""
+        if self._stopped:
+            return
+        self._stopped = True
+        self._server.close()
+        await self._server.wait_closed()
+
+
+async def _start_health_server(
+    *,
+    port: int,
+    host: str = "0.0.0.0",
+) -> _MinimalHealthServer:
+    """Démarre un endpoint HTTP non bloquant répondant 200 OK sur `/` et `/health`."""
+
+    async def _handle_client(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            raw_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            if not raw_line:
+                return
+            parts = raw_line.decode("ascii", errors="replace").strip().split()
+            method = parts[0].upper() if len(parts) >= 1 else "GET"
+            raw_path = parts[1].split("?", 1)[0] if len(parts) >= 2 else "/"
+
+            # Consomme les headers restants sans bloquer.
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+
+            if raw_path == "/":
+                status_line = "HTTP/1.1 200 OK"
+                payload = {"status": "ok", "service": "mini-stark"}
+            elif raw_path == "/health":
+                status_line = "HTTP/1.1 200 OK"
+                payload = {"status": "alive", "process": "running"}
+            else:
+                status_line = "HTTP/1.1 404 Not Found"
+                payload = {"status": "not_found"}
+
+            body = json.dumps(payload).encode("utf-8")
+            response_head = (
+                f"{status_line}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(response_head)
+            if method != "HEAD":
+                writer.write(body)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_server(_handle_client, host=host, port=port)
+    bound_port = server.sockets[0].getsockname()[1] if server.sockets else port
+    return _MinimalHealthServer(server=server, host=host, port=bound_port)
+
+
+def _register_shutdown_signals(stop_event: asyncio.Event, logger: Any) -> None:
+    """Branche SIGTERM et SIGINT sur `stop_event.set()` (compatible Linux et Windows)."""
+    loop = asyncio.get_running_loop()
+
+    def _trigger(sig_name: str) -> None:
+        if not stop_event.is_set():
+            logger.info(f"Signal système reçu ({sig_name}) — arrêt propre demandé.")
+            stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _trigger, sig.name)
+        except NotImplementedError:
+            # Windows : add_signal_handler n'est pas implémenté.
+            def _win_handler(_signum: int, _frame: Any, _name: str = sig.name) -> None:
+                loop.call_soon_threadsafe(_trigger, _name)
+
+            try:
+                signal.signal(sig, _win_handler)
+            except (ValueError, OSError):
+                pass
 
 
 if __name__ == "__main__":

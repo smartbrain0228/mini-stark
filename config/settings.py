@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -8,7 +9,8 @@ from dotenv import load_dotenv
 # CHARGEMENT DU FICHIER .ENV
 # ==========================================================
 
-load_dotenv()
+_ENV_PATH: Path = Path(__file__).resolve().parent.parent / ".env"
+load_dotenv(dotenv_path=_ENV_PATH)
 
 
 def _required(name: str) -> str:
@@ -203,6 +205,37 @@ ADVANCED_SQLITE_PATH: str = (
 ADVANCED_OI_PERSIST_INTERVAL_SEC: int = int(os.environ.get("ADVANCED_OI_PERSIST_INTERVAL_SEC", "30"))
 ADVANCED_RETENTION_DAYS: int = int(os.environ.get("ADVANCED_RETENTION_DAYS", "7"))
 ADVANCED_PERSISTENCE_QUEUE_SIZE: int = int(os.environ.get("ADVANCED_PERSISTENCE_QUEUE_SIZE", "2048"))
+
+
+# ==========================================================
+# SLIPPAGE GUARD (OKX DEMO MARKET ORDERS)
+# ==========================================================
+
+
+def resolve_max_entry_slippage_pct(raw: str | None = None) -> float:
+    """
+    Seuil maximal de déviation (%) entre le prix d'entrée prévu et le dernier prix
+    marché avant soumission d'un ordre Market OKX Demo (strictement positif et fini).
+    """
+    import math
+
+    raw_val = (
+        raw if raw is not None else os.environ.get("MAX_ENTRY_SLIPPAGE_PCT", "0.5")
+    ).strip()
+    try:
+        value = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"MAX_ENTRY_SLIPPAGE_PCT invalide '{raw_val}' : nombre strictement positif attendu."
+        ) from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(
+            f"MAX_ENTRY_SLIPPAGE_PCT invalide '{raw_val}' : doit être fini et strictement positif."
+        )
+    return value
+
+
+MAX_ENTRY_SLIPPAGE_PCT: float = resolve_max_entry_slippage_pct()
 
 
 # ==========================================================

@@ -50,7 +50,7 @@ class SqliteSlotConfigRepository:
     Compatible avec l'interface asynchrone de SlotConfigRepository.
     """
 
-    SCHEMA_VERSION = "2"
+    SCHEMA_VERSION = "3"
 
     def __init__(
         self,
@@ -109,6 +109,7 @@ class SqliteSlotConfigRepository:
                 tp_sl_mode TEXT NOT NULL DEFAULT 'FIXED',
                 break_even_enabled INTEGER NOT NULL DEFAULT 0,
                 trailing_stop_enabled INTEGER NOT NULL DEFAULT 0,
+                paper_initial_capital TEXT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -132,7 +133,8 @@ class SqliteSlotConfigRepository:
         needs_mode = "tp_sl_mode" not in cols
         needs_be = "break_even_enabled" not in cols
         needs_trail = "trailing_stop_enabled" not in cols
-        if not (needs_mode or needs_be or needs_trail):
+        needs_paper_cap = "paper_initial_capital" not in cols
+        if not (needs_mode or needs_be or needs_trail or needs_paper_cap):
             return
         try:
             conn.execute("BEGIN")
@@ -162,6 +164,10 @@ class SqliteSlotConfigRepository:
                 )
                 conn.execute(
                     "UPDATE slot_configs SET trailing_stop_enabled = dynamic_stop_loss_enabled;"
+                )
+            if needs_paper_cap:
+                conn.execute(
+                    "ALTER TABLE slot_configs ADD COLUMN paper_initial_capital TEXT NULL;"
                 )
             conn.commit()
         except Exception:
@@ -264,6 +270,7 @@ class SqliteSlotConfigRepository:
             str(config.tp_sl_mode).upper(),
             1 if config.break_even_enabled else 0,
             1 if config.trailing_stop_enabled else 0,
+            (str(config.paper_initial_capital) if config.paper_initial_capital is not None else None),
             now_iso,
             now_iso,
         )
@@ -336,6 +343,11 @@ class SqliteSlotConfigRepository:
             tp_sl_mode=(str(row["tp_sl_mode"]).upper() if "tp_sl_mode" in row.keys() else None),
             break_even_enabled=(bool(row["break_even_enabled"]) if "break_even_enabled" in row.keys() else None),
             trailing_stop_enabled=(bool(row["trailing_stop_enabled"]) if "trailing_stop_enabled" in row.keys() else None),
+            paper_initial_capital=(
+                float(row["paper_initial_capital"])
+                if "paper_initial_capital" in row.keys() and row["paper_initial_capital"] is not None
+                else None
+            ),
         )
 
     # ==========================================================
@@ -357,8 +369,8 @@ class SqliteSlotConfigRepository:
                         leverage_max, max_positions, max_trades, dynamic_stop_loss_enabled,
                         stop_loss_monitor_timeframe, dynamic_take_profit_enabled,
                         take_profit_monitor_timeframe, tp_sl_mode, break_even_enabled,
-                        trailing_stop_enabled, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        trailing_stop_enabled, paper_initial_capital, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     vals,
                 )
@@ -371,8 +383,8 @@ class SqliteSlotConfigRepository:
                         leverage_max, max_positions, max_trades, dynamic_stop_loss_enabled,
                         stop_loss_monitor_timeframe, dynamic_take_profit_enabled,
                         take_profit_monitor_timeframe, tp_sl_mode, break_even_enabled,
-                        trailing_stop_enabled, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        trailing_stop_enabled, paper_initial_capital, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(slot_id) DO UPDATE SET
                         asset_symbol = excluded.asset_symbol,
                         strategy_code = excluded.strategy_code,
@@ -392,6 +404,7 @@ class SqliteSlotConfigRepository:
                         tp_sl_mode = excluded.tp_sl_mode,
                         break_even_enabled = excluded.break_even_enabled,
                         trailing_stop_enabled = excluded.trailing_stop_enabled,
+                        paper_initial_capital = excluded.paper_initial_capital,
                         updated_at = excluded.updated_at
                     """,
                     vals,

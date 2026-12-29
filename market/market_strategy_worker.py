@@ -123,7 +123,7 @@ class MarketStrategyWorker:
         min_candles_ltf: int = MIN_CANDLES_LTF,
         queue_maxsize: int = 2000,
         resolver: SlotDataResolver | None = None,
-        market_data_provider: str = "BYBIT_PYTHON",
+        market_data_provider: str = "OKX_PYTHON",
         market_data_client: Any | None = None,
         advanced_cache: Any | None = None,
     ) -> None:
@@ -143,7 +143,13 @@ class MarketStrategyWorker:
         if resolver is not None and self._advanced_cache is not None and hasattr(resolver, "set_advanced_cache"):
             if getattr(resolver, "advanced_cache", None) is None:
                 resolver.set_advanced_cache(self._advanced_cache)
-        self._market_data_provider = str(market_data_provider).strip().upper()
+        normalized_provider = str(market_data_provider).strip().upper()
+        if normalized_provider != "OKX_PYTHON":
+            raise ValueError(
+                f"Fournisseur de données non supporté pour MarketStrategyWorker : "
+                f"{market_data_provider!r} (attendu 'OKX_PYTHON')."
+            )
+        self._market_data_provider = normalized_provider
         self._market_data_client = market_data_client
 
         # File d'attente asynchrone des événements de marché

@@ -729,6 +729,17 @@ class SlotOrchestrator:
 
         # Alimentation filtrée du moteur Paper sur bougie FUTURES confirmée et timeframe pertinent
         if self._paper_engine is not None:
+            from risk_management.tp_sl_policy import TpSlPolicySnapshot
+
+            paper_repo = getattr(self._paper_engine, "_repository", None)
+            open_paper_by_slot: dict[str, list] = {}
+            if paper_repo is not None:
+                try:
+                    for pos in paper_repo.open_positions(event_sym):
+                        open_paper_by_slot.setdefault(pos.slot_id, []).append(pos)
+                except Exception:
+                    open_paper_by_slot = {}
+
             eligible_paper_slots: set[str] = set()
             for slot_id, ctx in list(self._slots.items()):
                 if ctx.slot.trading_mode != TradingEnvironment.PAPER:
@@ -737,23 +748,42 @@ class SlotOrchestrator:
                     continue
                 if ctx.config.asset_symbol.upper() != event_sym:
                     continue
-                if event_tf in self._paper_monitoring_timeframes(ctx.config):
+                relevant_paper_tfs = set(self._paper_monitoring_timeframes(ctx.config))
+                for pos in open_paper_by_slot.get(slot_id, ()):
+                    pos_policy = TpSlPolicySnapshot.from_json(
+                        getattr(pos, "tp_sl_policy_json", None)
+                    )
+                    if (
+                        (pos_policy.enable_break_even or pos_policy.enable_trailing_stop)
+                        and pos_policy.stop_loss_monitor_timeframe
+                    ):
+                        relevant_paper_tfs.add(pos_policy.stop_loss_monitor_timeframe.lower())
+                    if pos_policy.enable_dynamic_tp and pos_policy.take_profit_monitor_timeframe:
+                        relevant_paper_tfs.add(pos_policy.take_profit_monitor_timeframe.lower())
+                if event_tf in relevant_paper_tfs:
                     eligible_paper_slots.add(slot_id)
 
             if eligible_paper_slots:
                 open_ids_before: set[str] = set()
-                paper_repo = getattr(self._paper_engine, "_repository", None)
                 if paper_repo is not None:
                     try:
                         open_ids_before = {p.id for p in paper_repo.open_positions()}
                     except Exception:
                         open_ids_before = set()
 
+                paper_history_candles = candle_store.get_candles(
+                    symbol=event.symbol,
+                    timeframe=event.timeframe,
+                    market_type=event.market_type,
+                )
+
                 try:
                     closed_slot_ids = await self._paper_engine.process_candle(
                         candle=event.candle,
                         symbol=event.symbol,
                         slot_ids=eligible_paper_slots,
+                        history_candles=paper_history_candles or None,
+                        timeframe=event.timeframe,
                     )
                     for closed_sid in closed_slot_ids or ():
                         self.notify_position_closed(closed_sid)
@@ -822,7 +852,6 @@ class SlotOrchestrator:
                 continue
 
             # 4. Vérification du timeframe pertinent à partir du snapshot figé de la position
-            config = ctx.config
             relevant_timeframes: set[str] = set()
 
             # Timeframe LTF de base du trade
@@ -837,13 +866,13 @@ class SlotOrchestrator:
             dyn_sl_active = trade_policy.enable_break_even or trade_policy.enable_trailing_stop
             dyn_tp_active = trade_policy.enable_dynamic_tp
 
-            # Timeframe de monitoring Dynamic SL uniquement si le snapshot figé du trade l'active
-            if dyn_sl_active and config and config.stop_loss_monitor_timeframe:
-                relevant_timeframes.add(config.stop_loss_monitor_timeframe.lower())
+            # Timeframe de monitoring Dynamic SL lu exclusivement depuis le snapshot figé du trade
+            if dyn_sl_active and trade_policy.stop_loss_monitor_timeframe:
+                relevant_timeframes.add(trade_policy.stop_loss_monitor_timeframe.lower())
 
-            # Timeframe de monitoring Dynamic TP uniquement si le snapshot figé du trade l'active
-            if dyn_tp_active and config and config.take_profit_monitor_timeframe:
-                relevant_timeframes.add(config.take_profit_monitor_timeframe.lower())
+            # Timeframe de monitoring Dynamic TP lu exclusivement depuis le snapshot figé du trade
+            if dyn_tp_active and trade_policy.take_profit_monitor_timeframe:
+                relevant_timeframes.add(trade_policy.take_profit_monitor_timeframe.lower())
 
             if event_tf not in relevant_timeframes:
                 continue
@@ -863,6 +892,7 @@ class SlotOrchestrator:
                 slot=trade.slot,
                 candles=candles,
                 trade=trade,
+                timeframe=event.timeframe,
             )
 
     async def on_strategy_evaluated(
@@ -1366,8 +1396,8 @@ class SlotOrchestrator:
                             )
                             return False
 
-                    # 4. Solde virtuel disponible via l'interface publique (ZÉRO appel Bybit)
-                    available_balance = float(self._paper_engine.get_available_balance())
+                    # 4. Solde virtuel disponible du slot (isolé si configuré, sinon compte historique)
+                    available_balance = float(self._paper_engine.get_available_balance(slot.slot_id))
                     if available_balance <= 0:
                         logger.warning(
                             f"[{slot.slot_id}] Solde Paper disponible insuffisant : {available_balance} USDT."
@@ -1387,14 +1417,26 @@ class SlotOrchestrator:
                         return False
 
                     try:
-                        quantity, applied_leverage = self._risk_manager.calculate_quantity(
+                        from paper.fees import PAPER_ENTRY_FEE_RATE, PAPER_EXIT_FEE_RATE
+                        from risk_management.dynamic_sizing import compute_sizing_for_slot
+
+                        sizing_res = compute_sizing_for_slot(
                             slot_config=slot_config,
                             trade_plan=trade_plan,
-                            account_balance=available_balance,
+                            available_balance=available_balance,
+                            entry_fee_rate=PAPER_ENTRY_FEE_RATE,
+                            exit_fee_rate=PAPER_EXIT_FEE_RATE,
                         )
+                        if not sizing_res.accepted:
+                            logger.warning(
+                                f"[{slot.slot_id}] Trade Paper refusé par dynamic_sizing : {sizing_res.rejection_reason}"
+                            )
+                            return False
+                        quantity = sizing_res.quantity
+                        applied_leverage = sizing_res.applied_leverage
                     except Exception as exc:
                         logger.warning(
-                            f"[{slot.slot_id}] Rejet du dimensionnement RiskManager pour le slot Paper : {exc}"
+                            f"[{slot.slot_id}] Rejet du dimensionnement Paper : {exc}"
                         )
                         return False
 
@@ -1402,7 +1444,17 @@ class SlotOrchestrator:
                     if not committed:
                         return False
 
-                    exchange_name = "OKX" if self._market_data_provider == "OKX_PYTHON" else "BYBIT"
+                    if self._market_data_provider != "OKX_PYTHON":
+                        raise ValueError(
+                            f"[{slot.slot_id}] Fournisseur de données non supporté pour l'exécution Paper : "
+                            f"{self._market_data_provider!r} (attendu 'OKX_PYTHON')."
+                        )
+                    exchange_name = "OKX"
+                    paper_policy = (
+                        slot_config.to_tp_sl_policy_snapshot()
+                        if hasattr(slot_config, "to_tp_sl_policy_snapshot")
+                        else None
+                    )
 
                     try:
                         order = await self._paper_engine.submit_signal(
@@ -1417,6 +1469,7 @@ class SlotOrchestrator:
                             exchange=exchange_name,
                             market_type="FUTURES",
                             risk_reward=getattr(trade_plan, "reward_risk_ratio", None),
+                            tp_sl_policy=paper_policy,
                         )
                         order_submitted = order is not None
                         logger.info(

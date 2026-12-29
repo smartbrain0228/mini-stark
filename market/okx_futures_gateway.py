@@ -962,6 +962,63 @@ class OkxFuturesGateway:
             "raw": dict(entry),
         }
 
+    async def get_ticker(self, inst_id: str) -> dict[str, Any]:
+        """
+        Récupère en lecture seule le ticker public OKX V5 (`GET /api/v5/market/ticker`).
+        Valide le code de retour OKX (via `_request`), le champ `last` (Decimal fini > 0)
+        et le timestamp `ts` éventuel.
+        """
+        target_id = str(inst_id or "").strip().upper()
+        if not target_id:
+            raise OkxConfigurationError("inst_id est obligatoire pour get_ticker().")
+
+        payload = await self._request(
+            "GET",
+            "/api/v5/market/ticker",
+            params={"instId": target_id},
+        )
+        data_list = payload.get("data")
+        if not isinstance(data_list, list) or not data_list or not isinstance(data_list[0], dict):
+            raise OkxInvalidResponseError(
+                f"Réponse OKX /api/v5/market/ticker vide pour '{target_id}'."
+            )
+
+        entry = data_list[0]
+        raw_last = entry.get("last")
+        if raw_last is None or isinstance(raw_last, bool) or str(raw_last).strip() == "":
+            raise OkxInvalidResponseError(
+                f"Champ 'last' absent dans /api/v5/market/ticker pour '{target_id}'."
+            )
+        try:
+            last_px = Decimal(str(raw_last).strip())
+        except Exception as exc:
+            raise OkxInvalidResponseError(
+                f"Prix 'last' invalide dans /api/v5/market/ticker pour '{target_id}' : {raw_last!r}"
+            ) from exc
+        if not last_px.is_finite() or last_px <= Decimal("0"):
+            raise OkxInvalidResponseError(
+                f"Prix 'last' non positif ou non fini dans /api/v5/market/ticker pour '{target_id}' : {raw_last!r}"
+            )
+
+        ts_ms: int | None = None
+        raw_ts = entry.get("ts")
+        if raw_ts is not None and str(raw_ts).strip() != "":
+            try:
+                parsed_ts = int(str(raw_ts).strip())
+            except (TypeError, ValueError) as exc:
+                raise OkxInvalidResponseError(
+                    f"Timestamp 'ts' invalide dans /api/v5/market/ticker pour '{target_id}' : {raw_ts!r}"
+                ) from exc
+            if parsed_ts > 0:
+                ts_ms = parsed_ts
+
+        return {
+            "inst_id": str(entry.get("instId") or target_id).strip().upper(),
+            "last": last_px,
+            "ts_ms": ts_ms,
+            "raw": dict(entry),
+        }
+
     async def get_account_config(self) -> dict[str, Any]:
         """
         Consulte la configuration du compte privé OKX Demo (`GET /api/v5/account/config`).

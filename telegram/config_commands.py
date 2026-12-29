@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Any
 
 from telegram import Update
@@ -44,6 +45,7 @@ class ConfigCommands:
         spot_ws: Any | None = None,
         futures_ws: Any | None = None,
         repository: Any | None = None,
+        trade_repository: Any | None = None,
     ) -> None:
         self._repository = (
             repository
@@ -53,11 +55,14 @@ class ConfigCommands:
                 busy_timeout_ms=SLOT_CONFIG_SQLITE_BUSY_TIMEOUT_MS,
             )
         )
-        try:
-            from storage.trades import TradeRepository
-            self._trade_repository = TradeRepository()
-        except Exception:
-            self._trade_repository = None
+        if trade_repository is not None:
+            self._trade_repository = trade_repository
+        else:
+            try:
+                from storage.trades import TradeRepository
+                self._trade_repository = TradeRepository()
+            except Exception:
+                self._trade_repository = None
         self._orchestrator = orchestrator
         self._spot_ws = spot_ws
         self._futures_ws = futures_ws
@@ -67,6 +72,37 @@ class ConfigCommands:
         self._drafts: dict[str, SlotConfig] = {}
         # Suivi des saisies texte personnalisées en attente : key = str(user_id) -> {"slot_id": slot_id, "field": field}
         self._pending_input: dict[str, dict[str, str]] = {}
+
+    @staticmethod
+    def _clone_config(current_config: SlotConfig, **overrides: Any) -> SlotConfig:
+        """Clone un SlotConfig en préservant systématiquement TOUS les champs existants, y compris timeframe_roles."""
+        params: dict[str, Any] = dict(
+            asset_symbol=current_config.asset_symbol,
+            strategy=current_config.strategy,
+            strategy_timeframe_profile=current_config.strategy_timeframe_profile,
+            timeframe_roles=current_config.timeframe_roles,
+            execution_mode=current_config.execution_mode,
+            capital_max=current_config.capital_max,
+            risk_type=current_config.risk_type,
+            risk_max=current_config.risk_max,
+            leverage_max=current_config.leverage_max,
+            max_positions=current_config.max_positions,
+            max_trades=current_config.max_trades,
+            dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
+            dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
+            stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
+            take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
+            tp_sl_mode=current_config.tp_sl_mode,
+            break_even_enabled=current_config.break_even_enabled,
+            trailing_stop_enabled=current_config.trailing_stop_enabled,
+            paper_initial_capital=current_config.paper_initial_capital,
+        )
+        if "strategy_timeframe_profile" in overrides and "timeframe_roles" not in overrides:
+            params["timeframe_roles"] = None
+        if "timeframe_roles" in overrides and "strategy_timeframe_profile" not in overrides:
+            params["strategy_timeframe_profile"] = None
+        params.update(overrides)
+        return SlotConfig(**params)
 
     def set_repository(self, repository: Any) -> None:
         """Associe le repository SQLite local de configuration des slots."""
@@ -341,7 +377,28 @@ class ConfigCommands:
             f"{streams_block}"
             f"⚙️ <b>EXÉCUTION</b>\n"
             f"• <b>Mode :</b> <b>{config.execution_mode.value.upper()}</b>\n"
-            f"• <b>Capital max :</b> <code>{config.capital_max:g} USDT</code>\n"
+            + (
+                f"• <b>Capital initial (Paper) :</b> <code>"
+                + (f"{config.paper_initial_capital:g} USDT" if config.paper_initial_capital is not None else "Non défini")
+                + "</code>\n"
+                + (
+                    (
+                        lambda bal: (
+                            f"• <b>Solde virtuel actuel :</b> <code>{bal.available_balance} USDT</code> "
+                            f"(équité <code>{bal.equity} USDT</code>)\n"
+                            if bal is not None and getattr(bal, "account_id", "") == f"paper:{slot.slot_id}"
+                            else ""
+                        )
+                    )(
+                        getattr(getattr(self._orchestrator, "_paper_engine", None), "get_balance", lambda _sid: None)(slot.slot_id)
+                        if self._orchestrator is not None
+                        else None
+                    )
+                )
+                if slot.trading_mode == TradingEnvironment.PAPER
+                else ""
+            )
+            + f"• <b>Capital max / trade :</b> <code>{config.capital_max:g} USDT</code>\n"
             f"• <b>Positions max :</b> <code>{config.max_positions}</code>\n"
             f"{trades_status_lines}\n"
             f"⚠️ <b>RISQUE</b>\n"
@@ -577,98 +634,44 @@ class ConfigCommands:
         try:
             if field == "capital":
                 val = float(raw_text)
-                draft_config = SlotConfig(
-                    asset_symbol=current_config.asset_symbol,
-                    strategy=current_config.strategy,
-                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
-                    execution_mode=current_config.execution_mode,
-                    capital_max=val,
-                    risk_type=current_config.risk_type,
-                    risk_max=current_config.risk_max,
-                    leverage_max=current_config.leverage_max,
-                    max_positions=current_config.max_positions,
-                    max_trades=current_config.max_trades,
-                    dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
-                    dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
-                    stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
-                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
+                if not math.isfinite(val) or val <= 0:
+                    raise ValueError("Le capital maximum doit être un nombre fini strictement positif.")
+                draft_config = self._clone_config(current_config, capital_max=val)
+            elif field == "htf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"📈 <b>Choisir le timeframe supérieur (HTF) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.htf_choices_menu(slot_id),
                 )
+            elif field == "ltf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"📉 <b>Choisir le timeframe inférieur (LTF) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.ltf_choices_menu(slot_id),
+                )
+            elif field == "paper_capital":
+                val = float(raw_text)
+                if not math.isfinite(val) or val <= 0:
+                    raise ValueError("Le capital initial Paper doit être un nombre fini strictement positif.")
+                draft_config = self._clone_config(current_config, paper_initial_capital=val)
             elif field == "risk_val":
                 val = float(raw_text)
-                draft_config = SlotConfig(
-                    asset_symbol=current_config.asset_symbol,
-                    strategy=current_config.strategy,
-                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
-                    execution_mode=current_config.execution_mode,
-                    capital_max=current_config.capital_max,
-                    risk_type=current_config.risk_type,
-                    risk_max=val,
-                    leverage_max=current_config.leverage_max,
-                    max_positions=current_config.max_positions,
-                    max_trades=current_config.max_trades,
-                    dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
-                    dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
-                    stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
-                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
-                )
+                draft_config = self._clone_config(current_config, risk_max=val)
             elif field == "max_trades":
                 if "." in raw_text:
                     raise TypeError("max_trades doit être un entier (int) ou None")
                 val = int(raw_text)
-                draft_config = SlotConfig(
-                    asset_symbol=current_config.asset_symbol,
-                    strategy=current_config.strategy,
-                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
-                    execution_mode=current_config.execution_mode,
-                    capital_max=current_config.capital_max,
-                    risk_type=current_config.risk_type,
-                    risk_max=current_config.risk_max,
-                    leverage_max=current_config.leverage_max,
-                    max_positions=current_config.max_positions,
-                    max_trades=val,
-                    dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
-                    dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
-                    stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
-                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
-                )
+                draft_config = self._clone_config(current_config, max_trades=val)
             elif field == "leverage":
                 if "." in raw_text:
                     raise TypeError("leverage_max doit être un entier (int)")
                 val = int(raw_text)
-                draft_config = SlotConfig(
-                    asset_symbol=current_config.asset_symbol,
-                    strategy=current_config.strategy,
-                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
-                    execution_mode=current_config.execution_mode,
-                    capital_max=current_config.capital_max,
-                    risk_type=current_config.risk_type,
-                    risk_max=current_config.risk_max,
-                    leverage_max=val,
-                    max_positions=current_config.max_positions,
-                    max_trades=current_config.max_trades,
-                    dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
-                    dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
-                    stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
-                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
-                )
+                draft_config = self._clone_config(current_config, leverage_max=val)
             elif field == "sl_tf":
                 val = raw_text.lower()
-                draft_config = SlotConfig(
-                    asset_symbol=current_config.asset_symbol,
-                    strategy=current_config.strategy,
-                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
-                    execution_mode=current_config.execution_mode,
-                    capital_max=current_config.capital_max,
-                    risk_type=current_config.risk_type,
-                    risk_max=current_config.risk_max,
-                    leverage_max=current_config.leverage_max,
-                    max_positions=current_config.max_positions,
-                    max_trades=current_config.max_trades,
-                    dynamic_stop_loss_enabled=current_config.dynamic_stop_loss_enabled,
-                    dynamic_take_profit_enabled=current_config.dynamic_take_profit_enabled,
-                    stop_loss_monitor_timeframe=val,
-                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
-                )
+                draft_config = self._clone_config(current_config, stop_loss_monitor_timeframe=val)
             else:
                 return False
 
@@ -793,7 +796,7 @@ class ConfigCommands:
             elif field == "sl_tf":
                 prompt_text = (
                     f"⏱️ <b>Valeur personnalisée — Timeframe SL Monitor pour {slot_id}</b>\n\n"
-                    f"Entrez un timeframe unitaire valide supporté par Binance (ex: <code>1m</code>, <code>3m</code>, <code>5m</code>, <code>15m</code>, <code>30m</code>, <code>1h</code>) :\n\n"
+                    f"Entrez un timeframe unitaire valide supporté par OKX (ex: <code>1m</code>, <code>3m</code>, <code>5m</code>, <code>15m</code>, <code>30m</code>, <code>1h</code>) :\n\n"
                     f"<i>Envoyez simplement la valeur par message texte.</i>"
                 )
             else:
@@ -891,6 +894,32 @@ class ConfigCommands:
                     parse_mode="HTML",
                     reply_markup=TelegramMenus.max_positions_choices_menu(slot_id),
                 )
+            elif field == "htf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"📈 <b>Choisir le timeframe supérieur (HTF) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.htf_choices_menu(slot_id),
+                )
+            elif field == "ltf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"📉 <b>Choisir le timeframe inférieur (LTF) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.ltf_choices_menu(slot_id),
+                )
+            elif field == "paper_capital":
+                self._pending_input[str(user_id)] = {"slot_id": slot_id, "field": "paper_capital"}
+                await self._safe_edit_message(
+                    query,
+                    text=(
+                        f"🏦 <b>Capital initial Paper pour {slot_id} :</b>\n"
+                        "Choisissez un montant ou envoyez un montant libre en USDT (ex. <code>1500</code>).\n"
+                        "<i>Un compte déjà initialisé conserve son solde et son historique.</i>"
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.paper_initial_capital_choices_menu(slot_id),
+                )
             elif field == "tp_sl_mode":
                 await self._safe_edit_message(
                     query,
@@ -940,21 +969,10 @@ class ConfigCommands:
             executed_count = await self._count_executed_trades_for_slot(slot)
 
             try:
-                draft_config = SlotConfig(
-                    asset_symbol=current_config.asset_symbol,
-                    strategy=current_config.strategy,
-                    strategy_timeframe_profile=current_config.strategy_timeframe_profile,
-                    execution_mode=current_config.execution_mode,
-                    capital_max=current_config.capital_max,
-                    risk_type=current_config.risk_type,
-                    risk_max=current_config.risk_max,
-                    leverage_max=current_config.leverage_max,
-                    max_positions=current_config.max_positions,
-                    max_trades=current_config.max_trades,
+                draft_config = self._clone_config(
+                    current_config,
                     dynamic_stop_loss_enabled=dsl,
                     dynamic_take_profit_enabled=dtp,
-                    stop_loss_monitor_timeframe=current_config.stop_loss_monitor_timeframe,
-                    take_profit_monitor_timeframe=current_config.take_profit_monitor_timeframe,
                     tp_sl_mode=tp_sl_mode,
                     break_even_enabled=be_enabled,
                     trailing_stop_enabled=trail_enabled,
@@ -1001,6 +1019,7 @@ class ConfigCommands:
             asset_sym = current_config.asset_symbol
             strat = current_config.strategy
             strat_tf = current_config.strategy_timeframe_profile
+            tf_roles = current_config.timeframe_roles
             mode = current_config.execution_mode
             cap = current_config.capital_max
             r_type = current_config.risk_type
@@ -1013,19 +1032,149 @@ class ConfigCommands:
             tp_sl_mode = current_config.tp_sl_mode
             be_enabled = current_config.break_even_enabled
             trail_enabled = current_config.trailing_stop_enabled
+            paper_init_cap = current_config.paper_initial_capital
             sl_tf = current_config.stop_loss_monitor_timeframe
             tp_tf = current_config.take_profit_monitor_timeframe
 
             if field == "asset":
-                asset_sym = get_asset(val).symbol
+                chosen_asset = get_asset(val)
+                asset_sym = chosen_asset.symbol
+
+                # Règle OKX Demo : interdire le même instrument simultanément sur plusieurs slots DEMO.
+                # Règle Paper Trading : autoriser le même actif sur plusieurs slots PAPER.
+                if slot.trading_mode == TradingEnvironment.DEMO:
+                    from core.slot_registry import DEMO_SLOTS
+                    from market.okx_market_data import okx_inst_id
+                    from market.subscriptions import MarketType
+
+                    target_inst = okx_inst_id(MarketType.FUTURES, asset_sym)
+                    for other_slot in DEMO_SLOTS:
+                        if other_slot.slot_id == slot.slot_id:
+                            continue
+                        other_cfg = await self._repository.get(slot=other_slot)
+                        if other_cfg is None:
+                            continue
+                        other_inst = okx_inst_id(MarketType.FUTURES, other_cfg.asset_symbol)
+                        if other_inst == target_inst:
+                            executed_count = await self._count_executed_trades_for_slot(slot)
+                            err_msg = (
+                                f"Actif refusé en OKX Demo : {asset_sym} ({target_inst}) est déjà "
+                                f"sélectionné dans le slot {other_slot.slot_id}. "
+                                f"Chaque slot OKX Demo doit utiliser un instrument distinct."
+                            )
+                            err_text = self._format_slot_display(
+                                slot=slot,
+                                config=current_config,
+                                error_msg=err_msg,
+                                executed_count=executed_count,
+                            )
+                            await self._safe_edit_message(
+                                query,
+                                text=err_text,
+                                parse_mode="HTML",
+                                reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                            )
+                            return
             elif field == "strategy":
                 strat = get_strategy(val)
             elif field == "strat_tf":
                 strat_tf = get_profile(int(val))
+                from core.models.timeframe_roles import TimeframeRoleConfig
+                tf_roles = TimeframeRoleConfig.from_legacy_profile(strat_tf)
+            elif field in ("htf", "ltf"):
+                from core.models.timeframe_roles import (
+                    TIMEFRAME_MINUTES,
+                    TimeframeRoleConfig,
+                    validate_timeframe,
+                )
+                from market.okx_market_data import TIMEFRAME_TO_BAR
+
+                try:
+                    chosen_tf = validate_timeframe(val)
+                except (ValueError, TypeError):
+                    chosen_tf = ""
+                if not chosen_tf or chosen_tf not in TIMEFRAME_TO_BAR:
+                    executed_count = await self._count_executed_trades_for_slot(slot)
+                    err_text = self._format_slot_display(
+                        slot=slot,
+                        config=current_config,
+                        error_msg=f"Timeframe '{val}' non supporté par OKX.",
+                        executed_count=executed_count,
+                    )
+                    await self._safe_edit_message(
+                        query,
+                        text=err_text,
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                    )
+                    return
+
+                cur_htf = (
+                    current_config.timeframe_roles.get("context")
+                    if current_config.timeframe_roles is not None
+                    else current_config.strategy_timeframe_profile.htf
+                )
+                cur_ltf = (
+                    current_config.timeframe_roles.get("entry")
+                    if current_config.timeframe_roles is not None
+                    else current_config.strategy_timeframe_profile.ltf
+                )
+                new_htf = chosen_tf if field == "htf" else cur_htf
+                new_ltf = chosen_tf if field == "ltf" else cur_ltf
+
+                if TIMEFRAME_MINUTES[new_htf] <= TIMEFRAME_MINUTES[new_ltf]:
+                    executed_count = await self._count_executed_trades_for_slot(slot)
+                    err_text = self._format_slot_display(
+                        slot=slot,
+                        config=current_config,
+                        error_msg=(
+                            f"Combinaison invalide : HTF ({new_htf.upper()}) doit être "
+                            f"strictement supérieur à LTF ({new_ltf.upper()})."
+                        ),
+                        executed_count=executed_count,
+                    )
+                    await self._safe_edit_message(
+                        query,
+                        text=err_text,
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                    )
+                    return
+
+                tf_roles = TimeframeRoleConfig(
+                    roles={
+                        "context": new_htf,
+                        "liquidity": new_ltf,
+                        "structure": new_ltf,
+                        "entry": new_ltf,
+                    },
+                    trigger_role="entry",
+                )
+                strat_tf = None
             elif field == "mode":
                 mode = TradingMode(val)
             elif field == "capital":
                 cap = float(val)
+            elif field == "htf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"📈 <b>Choisir le timeframe supérieur (HTF) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.htf_choices_menu(slot_id),
+                )
+            elif field == "ltf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"📉 <b>Choisir le timeframe inférieur (LTF) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.ltf_choices_menu(slot_id),
+                )
+            elif field == "paper_capital":
+                parsed_pc = float(val)
+                if not math.isfinite(parsed_pc) or parsed_pc <= 0:
+                    raise ValueError("Le capital initial Paper doit être un nombre fini strictement positif.")
+                paper_init_cap = parsed_pc
+                self._pending_input.pop(str(user_id), None)
             elif field == "risk_type":
                 r_type = RiskType(val)
                 # Réajuster par défaut à une valeur standard valide pour le type
@@ -1042,6 +1191,32 @@ class ConfigCommands:
                 sl_tf = None if val == "none" else val.lower()
             elif field == "tp_tf":
                 tp_tf = None if val == "none" else val.lower()
+            elif field == "htf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"📈 <b>Choisir le timeframe supérieur (HTF) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.htf_choices_menu(slot_id),
+                )
+            elif field == "ltf":
+                await self._safe_edit_message(
+                    query,
+                    text=f"📉 <b>Choisir le timeframe inférieur (LTF) pour {slot_id} :</b>",
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.ltf_choices_menu(slot_id),
+                )
+            elif field == "paper_capital":
+                self._pending_input[str(user_id)] = {"slot_id": slot_id, "field": "paper_capital"}
+                await self._safe_edit_message(
+                    query,
+                    text=(
+                        f"🏦 <b>Capital initial Paper pour {slot_id} :</b>\n"
+                        "Choisissez un montant ou envoyez un montant libre en USDT (ex. <code>1500</code>).\n"
+                        "<i>Un compte déjà initialisé conserve son solde et son historique.</i>"
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.paper_initial_capital_choices_menu(slot_id),
+                )
             elif field == "tp_sl_mode":
                 chosen_mode = val.strip().upper()
                 tp_sl_mode = chosen_mode
@@ -1063,6 +1238,7 @@ class ConfigCommands:
                     asset_symbol=asset_sym,
                     strategy=strat,
                     strategy_timeframe_profile=strat_tf,
+                    timeframe_roles=tf_roles,
                     execution_mode=mode,
                     capital_max=cap,
                     risk_type=r_type,
@@ -1077,6 +1253,7 @@ class ConfigCommands:
                     tp_sl_mode=tp_sl_mode,
                     break_even_enabled=be_enabled,
                     trailing_stop_enabled=trail_enabled,
+                    paper_initial_capital=paper_init_cap,
                 )
                 self._drafts[draft_key] = draft_config
                 is_live = slot.trading_mode == TradingEnvironment.LIVE
@@ -1127,6 +1304,33 @@ class ConfigCommands:
                 if reloaded is None:
                     reloaded = draft_config
 
+                # 3bis. Initialisation idempotente du compte virtuel paper:<slot_id> (jamais de réinitialisation)
+                paper_notice = ""
+                if (
+                    slot.trading_mode == TradingEnvironment.PAPER
+                    and reloaded.paper_initial_capital is not None
+                    and self._orchestrator is not None
+                ):
+                    paper_engine = getattr(self._orchestrator, "_paper_engine", None)
+                    paper_repo = getattr(paper_engine, "_repository", None) if paper_engine is not None else None
+                    if paper_repo is not None and hasattr(paper_repo, "configure_slot_balance_async"):
+                        existing_bal = getattr(paper_repo, "_slot_balances", {})
+                        existed_before = slot.slot_id in existing_bal
+                        await paper_repo.configure_slot_balance_async(
+                            slot.slot_id,
+                            reloaded.paper_initial_capital,
+                        )
+                        if existed_before:
+                            paper_notice = (
+                                f"\nℹ️ <i>Compte <code>paper:{slot.slot_id}</code> déjà initialisé : "
+                                "solde et historique conservés (non réinitialisés).</i>\n"
+                            )
+                        else:
+                            paper_notice = (
+                                f"\n✅ <i>Compte <code>paper:{slot.slot_id}</code> initialisé à "
+                                f"{reloaded.paper_initial_capital:g} USDT.</i>\n"
+                            )
+
                 # 4. Actualisation à chaud du runtime SlotOrchestrator et des abonnements WebSocket
                 if self._orchestrator is not None:
                     try:
@@ -1159,7 +1363,9 @@ class ConfigCommands:
 
                 executed_count = await self._count_executed_trades_for_slot(slot)
                 saved_text = (
-                    "✅ <b>CONFIGURATION ENREGISTRÉE AVEC SUCCÈS DANS SQLITE !</b>\n\n"
+                    "✅ <b>CONFIGURATION ENREGISTRÉE AVEC SUCCÈS DANS SQLITE !</b>\n"
+                    + paper_notice
+                    + "\n"
                     + self._format_slot_display(
                         slot=slot,
                         config=reloaded,

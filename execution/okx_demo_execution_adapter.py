@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from decimal import Decimal
 import logging
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -187,6 +188,9 @@ class OkxDemoExecutionAdapter(ExchangeExecutionInterface):
         sizing_adapter: OkxRiskSizingAdapter | None = None,
         private_ws: OkxPrivateWebSocketClient | None = None,
         default_td_mode: str = "isolated",
+        price_cache: Any | None = None,
+        max_entry_slippage_pct: Decimal | float | str | None = None,
+        max_price_age_ms: int = 15_000,
     ) -> None:
         if (
             gateway.environment != TradingEnvironment.DEMO
@@ -201,12 +205,26 @@ class OkxDemoExecutionAdapter(ExchangeExecutionInterface):
         if clean_td not in ("isolated", "cross"):
             raise OkxDemoAdapterError(f"default_td_mode invalide : {default_td_mode!r}")
 
+        if max_entry_slippage_pct is None:
+            from config.settings import MAX_ENTRY_SLIPPAGE_PCT
+
+            resolved_slippage = Decimal(str(MAX_ENTRY_SLIPPAGE_PCT))
+        else:
+            resolved_slippage = _to_strict_decimal(max_entry_slippage_pct, "max_entry_slippage_pct")
+        if not resolved_slippage.is_finite() or resolved_slippage <= Decimal("0"):
+            raise OkxDemoAdapterError(
+                f"max_entry_slippage_pct invalide : {max_entry_slippage_pct!r} (doit être fini et > 0)."
+            )
+
         self._gateway = gateway
         self._lifecycle = lifecycle
         self._preflight = preflight or OkxAccountPreflightValidator()
         self._sizing = sizing_adapter or OkxRiskSizingAdapter()
         self._default_td_mode = clean_td
         self._private_ws: OkxPrivateWebSocketClient | None = None
+        self._price_cache = price_cache
+        self._max_entry_slippage_pct = resolved_slippage
+        self._max_price_age_ms = max(1, int(max_price_age_ms))
 
         # Index mémoire léger (inst_id -> dernier attachAlgoClOrdId) facilitant la résolution SL/TP
         self._tracked_algo_cl_ids: dict[str, str] = {}
@@ -459,6 +477,159 @@ class OkxDemoExecutionAdapter(ExchangeExecutionInterface):
             order_role=order_role,
         )
 
+    async def _resolve_current_market_price(
+        self,
+        instrument: OkxSwapInstrument,
+    ) -> tuple[Decimal | None, str | None]:
+        """
+        Récupère le dernier prix marché frais depuis PriceCache, sinon via le ticker OKX
+        si la passerelle expose `get_ticker`. Rejette tout prix absent, périmé ou invalide.
+        """
+        # 1. PriceCache (essai par inst_id puis par paire normalisée base+quote).
+        if self._price_cache is not None and hasattr(self._price_cache, "get_price"):
+            candidate_symbols = [
+                instrument.inst_id,
+                f"{instrument.base_ccy}{instrument.quote_ccy}",
+            ]
+            saw_stale_entry = False
+            for sym in candidate_symbols:
+                raw_entry = self._price_cache.get_price(sym, market_type="FUTURES")
+                if raw_entry is not None:
+                    fresh_entry = self._price_cache.get_price(
+                        sym,
+                        market_type="FUTURES",
+                        max_age_ms=self._max_price_age_ms,
+                    )
+                    if fresh_entry is None:
+                        saw_stale_entry = True
+                        continue
+                    try:
+                        px = Decimal(str(fresh_entry.last))
+                    except Exception:
+                        return None, "Prix PriceCache invalide."
+                    if not px.is_finite() or px <= Decimal("0"):
+                        return None, "Prix PriceCache non positif ou non fini."
+                    return px, None
+            if saw_stale_entry:
+                # Tentative de secours uniquement via ticker OKX si disponible, sinon rejet explicite.
+                if not hasattr(self._gateway, "get_ticker"):
+                    return None, "Prix PriceCache obsolète et aucun ticker OKX de secours disponible."
+
+        # 2. Fallback ticker OKX si exposé par la passerelle.
+        if hasattr(self._gateway, "get_ticker"):
+            try:
+                ticker = await self._gateway.get_ticker(inst_id=instrument.inst_id)
+            except Exception as exc:
+                return None, f"Échec de lecture du ticker OKX : {exc}"
+            raw_last = None
+            raw_ts_ms = None
+            if isinstance(ticker, dict):
+                raw_last = ticker.get("last")
+                raw_ts_ms = ticker.get("ts_ms")
+            else:
+                raw_last = getattr(ticker, "last", None)
+                raw_ts_ms = getattr(ticker, "ts_ms", None)
+            if raw_last is None:
+                return None, "Ticker OKX sans champ 'last'."
+            if raw_ts_ms is not None:
+                try:
+                    ts_ms = int(raw_ts_ms)
+                except (TypeError, ValueError):
+                    return None, "Timestamp du ticker OKX invalide."
+                if ts_ms <= 0:
+                    return None, "Timestamp du ticker OKX invalide."
+                age_ms = int(time.time() * 1000) - ts_ms
+                if age_ms > self._max_price_age_ms:
+                    return None, f"Ticker OKX obsolète ({age_ms}ms > {self._max_price_age_ms}ms)."
+            try:
+                px = Decimal(str(raw_last))
+            except Exception:
+                return None, "Prix du ticker OKX invalide."
+            if not px.is_finite() or px <= Decimal("0"):
+                return None, "Prix du ticker OKX non positif ou non fini."
+            return px, None
+
+        return None, "Prix courant indisponible (PriceCache vide/absent et ticker OKX indisponible)."
+
+    async def _enforce_entry_slippage_guard(
+        self,
+        *,
+        intent: OkxOrderIntent,
+        instrument: OkxSwapInstrument,
+        sizing: OkxOrderSizingResult,
+    ) -> None:
+        """
+        Contrôle juste avant le POST d'un ordre MARKET :
+        slippage_pct = abs(current_price - planned_entry_price) / planned_entry_price * 100
+        Règle de borne documentée : slippage_pct <= max_entry_slippage_pct => ACCEPTED ;
+        strictement supérieur => REJECTED (aucun POST envoyé).
+        """
+        if intent.ord_type != "market":
+            return
+
+        raw_planned = getattr(sizing, "normalized_entry_price", None)
+        if raw_planned is None:
+            raw_planned = intent.price
+        try:
+            planned_price = Decimal(str(raw_planned)) if raw_planned is not None else Decimal("0")
+        except Exception:
+            planned_price = Decimal("0")
+
+        if not planned_price.is_finite() or planned_price <= Decimal("0"):
+            logger.warning(
+                "[OKX Slippage] inst=%s side=%s planned=%r current=N/A slippage_pct=N/A max_pct=%s decision=REJECTED reason=%s",
+                instrument.inst_id,
+                intent.side,
+                raw_planned,
+                self._max_entry_slippage_pct,
+                "Prix d'entrée prévu invalide",
+            )
+            raise OkxDemoAdapterError(
+                "SLIPPAGE_REJECTED : prix d'entrée prévu invalide (nul, négatif ou non fini)."
+            )
+
+        current_price, fetch_err = await self._resolve_current_market_price(instrument)
+        if current_price is None:
+            reason = fetch_err or "Prix courant indisponible."
+            logger.warning(
+                "[OKX Slippage] inst=%s side=%s planned=%s current=N/A slippage_pct=N/A max_pct=%s decision=REJECTED reason=%s",
+                instrument.inst_id,
+                intent.side,
+                planned_price,
+                self._max_entry_slippage_pct,
+                reason,
+            )
+            raise OkxDemoAdapterError(f"SLIPPAGE_REJECTED : {reason}")
+
+        slippage_pct = (
+            abs(current_price - planned_price) / planned_price * Decimal("100")
+        )
+        if slippage_pct > self._max_entry_slippage_pct:
+            reason = (
+                f"Slippage {slippage_pct:.4f}% > seuil autorisé {self._max_entry_slippage_pct}%."
+            )
+            logger.warning(
+                "[OKX Slippage] inst=%s side=%s planned=%s current=%s slippage_pct=%.4f%% max_pct=%s decision=REJECTED reason=%s",
+                instrument.inst_id,
+                intent.side,
+                planned_price,
+                current_price,
+                slippage_pct,
+                self._max_entry_slippage_pct,
+                reason,
+            )
+            raise OkxDemoAdapterError(f"SLIPPAGE_REJECTED : {reason}")
+
+        logger.info(
+            "[OKX Slippage] inst=%s side=%s planned=%s current=%s slippage_pct=%.4f%% max_pct=%s decision=ACCEPTED reason=OK",
+            instrument.inst_id,
+            intent.side,
+            planned_price,
+            current_price,
+            slippage_pct,
+            self._max_entry_slippage_pct,
+        )
+
     async def submit(
         self,
         *,
@@ -539,6 +710,14 @@ class OkxDemoExecutionAdapter(ExchangeExecutionInterface):
                 ),
                 submitted=False,
             )
+
+        # Contrôle de slippage exécuté au plus près du POST d'exécution MARKET
+        # (avant create_local_order et avant gateway.place_order).
+        await self._enforce_entry_slippage_guard(
+            intent=intent,
+            instrument=instrument,
+            sizing=sizing,
+        )
 
         created = await self._lifecycle.create_local_order(
             inst_id=intent.inst_id,

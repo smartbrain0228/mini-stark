@@ -112,6 +112,8 @@ class TradeManager:
             enable_break_even=enable_dyn_sl,
             enable_trailing_stop=enable_dyn_sl,
             enable_dynamic_tp=enable_dyn_tp,
+            stop_loss_monitor_timeframe=getattr(slot_config, "stop_loss_monitor_timeframe", None),
+            take_profit_monitor_timeframe=getattr(slot_config, "take_profit_monitor_timeframe", None),
         )
 
     @staticmethod
@@ -181,6 +183,7 @@ class TradeManager:
         trade: Trade,
         candles: list,
         config: Any | None = None,
+        timeframe: str | None = None,
     ) -> bool:
         """
         Évalue la position ouverte via `TpSlPolicyEvaluator` et applique de manière
@@ -204,6 +207,12 @@ class TradeManager:
         current_price = _to_dec(candles[-1].close) if candles else _to_dec(trade.entry_price)
         last_swing_sl = _to_dec(trade.last_swing_sl) if trade.last_swing_sl is not None else None
 
+        initial_sl = (
+            _to_dec(trade.initial_stop_loss)
+            if getattr(trade, "initial_stop_loss", None) is not None
+            else current_sl
+        )
+
         decision = TpSlPolicyEvaluator.evaluate(
             policy=policy,
             side=trade.side,
@@ -211,9 +220,11 @@ class TradeManager:
             current_stop_loss=current_sl,
             current_take_profit=current_tp,
             candles=candles,
+            initial_stop_loss=initial_sl,
             is_be_reached=bool(trade.is_be_reached),
             last_swing_sl=last_swing_sl,
             timeframe_profile=trade.timeframe_profile,
+            timeframe=timeframe,
         )
 
         if decision.should_close and decision.exit_reason is not None:

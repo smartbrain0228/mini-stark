@@ -14,11 +14,27 @@ class InMemoryPaperRepository:
 
     def __init__(self, balance: VirtualBalance) -> None:
         self._balance = balance
+        self._slot_balances: dict[str, VirtualBalance] = {}
         self._orders: dict[str, VirtualOrder] = {}
         self._orders_by_key: dict[str, str] = {}
         self._positions: dict[str, VirtualPosition] = {}
 
-    def balance(self) -> VirtualBalance:
+    def configure_slot_balance(self, slot_id: str, initial_balance) -> VirtualBalance:
+        """Crée ou retourne un compte virtuel isolé `paper:<slot_id>` sans toucher à `paper-main`."""
+        account_id = f"paper:{slot_id}"
+        if slot_id not in self._slot_balances:
+            self._slot_balances[slot_id] = VirtualBalance(
+                initial_balance=initial_balance,
+                account_id=account_id,
+            )
+        return self._slot_balances[slot_id]
+
+    def has_slot_balance(self, slot_id: str) -> bool:
+        return slot_id in self._slot_balances
+
+    def balance(self, slot_id: str | None = None) -> VirtualBalance:
+        if slot_id is not None and slot_id in self._slot_balances:
+            return self._slot_balances[slot_id]
         return self._balance
 
     def create_order_if_absent(self, order: VirtualOrder) -> tuple[VirtualOrder, bool]:

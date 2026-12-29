@@ -28,14 +28,9 @@ class Asset:
 ASSETS: Final[tuple[Asset, ...]] = (
     Asset(1, "BTCUSDT", "BTC", "USDT"),
     Asset(2, "ETHUSDT", "ETH", "USDT"),
-    Asset(3, "BNBUSDT", "BNB", "USDT"),
-    Asset(4, "SOLUSDT", "SOL", "USDT"),
-    Asset(5, "XRPUSDT", "XRP", "USDT"),
-    Asset(6, "DOGEUSDT", "DOGE", "USDT"),
-    Asset(7, "ADAUSDT", "ADA", "USDT"),
-    Asset(8, "LINKUSDT", "LINK", "USDT"),
-    Asset(9, "AVAXUSDT", "AVAX", "USDT"),
-    Asset(10, "SUIUSDT", "SUI", "USDT"),
+    Asset(3, "SOLUSDT", "SOL", "USDT"),
+    Asset(4, "XRPUSDT", "XRP", "USDT"),
+    Asset(5, "BNBUSDT", "BNB", "USDT"),
 )
 
 

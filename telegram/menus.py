@@ -70,13 +70,13 @@ class TelegramMenus:
     @staticmethod
     def slots_menu() -> InlineKeyboardMarkup:
         """
-        Menu de sélection des 15 slots (DEMO et LIVE).
+        Menu de sélection Mini-Stark : 3 slots DEMO et 3 slots PAPER.
         """
         buttons: list[list[InlineKeyboardButton]] = []
 
-        # DEMO Slots Header & Rows (2 par ligne)
+        # DEMO Slots (Mini-Stark : 3 slots exposés — demo-01..demo-03)
         demo_row: list[InlineKeyboardButton] = []
-        for i, slot in enumerate(DEMO_SLOTS, 1):
+        for slot in DEMO_SLOTS[:3]:
             demo_row.append(
                 InlineKeyboardButton(
                     f"🧪 {slot.slot_id}",
@@ -89,24 +89,9 @@ class TelegramMenus:
         if demo_row:
             buttons.append(demo_row)
 
-        # LIVE Slots (Séparateur & 2 par ligne)
-        live_row: list[InlineKeyboardButton] = []
-        for slot in LIVE_SLOTS:
-            live_row.append(
-                InlineKeyboardButton(
-                    f"🔴 {slot.slot_id} (LIVE)",
-                    callback_data=f"cfg_slot:{slot.slot_id}",
-                )
-            )
-            if len(live_row) == 2:
-                buttons.append(live_row)
-                live_row = []
-        if live_row:
-            buttons.append(live_row)
-
-        # PAPER Slots (2 par ligne)
+        # PAPER Slots (Mini-Stark : 3 slots exposés — paper-01..paper-03)
         paper_row: list[InlineKeyboardButton] = []
-        for slot in PAPER_SLOTS:
+        for slot in PAPER_SLOTS[:3]:
             paper_row.append(
                 InlineKeyboardButton(
                     f"📝 {slot.slot_id} (PAPER)",
@@ -186,6 +171,10 @@ class TelegramMenus:
                 InlineKeyboardButton("⚙️ Mode (Auto/Man)", callback_data=f"cfg_edit:{slot_id}:mode"),
             ],
             [
+                InlineKeyboardButton("📈 HTF", callback_data=f"cfg_edit:{slot_id}:htf"),
+                InlineKeyboardButton("📉 LTF", callback_data=f"cfg_edit:{slot_id}:ltf"),
+            ],
+            [
                 InlineKeyboardButton("💰 Capital Max", callback_data=f"cfg_edit:{slot_id}:capital"),
                 InlineKeyboardButton("🎯 Type Risque", callback_data=f"cfg_edit:{slot_id}:risk_type"),
             ],
@@ -217,7 +206,79 @@ class TelegramMenus:
                 InlineKeyboardButton("🎯 Fiche du Slot (Contrôles)", callback_data=f"dash_slot:{slot_id}"),
             ],
         ]
+        if slot_id.startswith("paper-"):
+            keyboard.insert(
+                4,
+                [
+                    InlineKeyboardButton(
+                        "🏦 Capital initial (Paper)",
+                        callback_data=f"cfg_edit:{slot_id}:paper_capital",
+                    ),
+                ],
+            )
         return InlineKeyboardMarkup(keyboard)
+
+    @staticmethod
+    def htf_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix indépendant du timeframe supérieur (HTF) supporté par OKX."""
+        htf_values = ("15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d")
+        buttons: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+        for tf in htf_values:
+            row.append(
+                InlineKeyboardButton(
+                    tf.upper(),
+                    callback_data=f"cfg_set:{slot_id}:htf:{tf}",
+                )
+            )
+            if len(row) == 4:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        buttons.append([InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}")])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def ltf_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix indépendant du timeframe inférieur (LTF) supporté par OKX."""
+        ltf_values = ("1m", "3m", "5m", "15m", "30m", "1h")
+        buttons: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+        for tf in ltf_values:
+            row.append(
+                InlineKeyboardButton(
+                    tf.upper(),
+                    callback_data=f"cfg_set:{slot_id}:ltf:{tf}",
+                )
+            )
+            if len(row) == 3:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        buttons.append([InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}")])
+        return InlineKeyboardMarkup(buttons)
+
+    @staticmethod
+    def paper_initial_capital_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
+        """Choix prédéfinis du capital initial pour un slot Paper (saisie libre également active)."""
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("100 USDT", callback_data=f"cfg_set:{slot_id}:paper_capital:100"),
+                InlineKeyboardButton("500 USDT", callback_data=f"cfg_set:{slot_id}:paper_capital:500"),
+            ],
+            [
+                InlineKeyboardButton("1 000 USDT", callback_data=f"cfg_set:{slot_id}:paper_capital:1000"),
+                InlineKeyboardButton("2 000 USDT", callback_data=f"cfg_set:{slot_id}:paper_capital:2000"),
+            ],
+            [
+                InlineKeyboardButton("5 000 USDT", callback_data=f"cfg_set:{slot_id}:paper_capital:5000"),
+            ],
+            [
+                InlineKeyboardButton("🔙 Annuler / Retour Slot", callback_data=f"cfg_slot:{slot_id}"),
+            ],
+        ])
 
     @staticmethod
     def tp_sl_mode_choices_menu(slot_id: str) -> InlineKeyboardMarkup:
