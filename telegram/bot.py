@@ -48,10 +48,10 @@ class TelegramBot:
     def __init__(
         self,
         *,
-        connect_timeout: float = 30.0,
-        read_timeout: float = 30.0,
-        write_timeout: float = 30.0,
-        pool_timeout: float = 15.0,
+        connect_timeout: float = 15.0,
+        read_timeout: float = 15.0,
+        write_timeout: float = 15.0,
+        pool_timeout: float = 10.0,
         polling_timeout: int = 15,
         init_max_attempts: int = 3,
         mode: str | None = None,
@@ -59,6 +59,9 @@ class TelegramBot:
         webhook_secret: str | None = None,
         dedup_max_size: int = 500,
         pending_queue_max_size: int = 100,
+        concurrent_updates: int | bool = 8,
+        drain_timeout: float = 10.0,
+        active_tasks_timeout: float = 10.0,
     ) -> None:
 
         self._chat_id = TELEGRAM_CHAT_ID
@@ -78,6 +81,20 @@ class TelegramBot:
         self._pending_updates: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
             maxsize=max(1, int(pending_queue_max_size))
         )
+        # Tampon de sécurité uniquement pour une update déjà dépilée si la file est pleine à l'annulation.
+        self._requeue_buffer: deque[dict[str, Any]] = deque()
+        self._drain_timeout = max(0.05, float(drain_timeout))
+        self._active_tasks_timeout = max(0.05, float(active_tasks_timeout))
+        if isinstance(concurrent_updates, bool):
+            self._max_concurrent_updates = 8 if concurrent_updates else 1
+            ptb_concurrent: int | bool = self._max_concurrent_updates if concurrent_updates else False
+        else:
+            self._max_concurrent_updates = max(1, int(concurrent_updates))
+            ptb_concurrent = self._max_concurrent_updates
+        self._webhook_semaphore = asyncio.Semaphore(self._max_concurrent_updates)
+        self._webhook_worker_task: asyncio.Task[None] | None = None
+        self._active_update_tasks: set[asyncio.Task[Any]] = set()
+        self._webhook_stopping = False
 
         # Pool dédié aux appels API et notifications sortantes (send_message, edit_message, get_me)
         self._request = HTTPXRequest(
@@ -94,9 +111,9 @@ class TelegramBot:
         # résolution DNS + handshake TLS vers api.telegram.org dépasse 5s (~12-18s observés).
         self._get_updates_request = HTTPXRequest(
             connection_pool_size=4,
-            connect_timeout=connect_timeout,
+            connect_timeout=max(connect_timeout, 20.0),
             read_timeout=max(read_timeout, float(self._polling_timeout) + 15.0),
-            write_timeout=write_timeout,
+            write_timeout=max(write_timeout, 20.0),
             pool_timeout=pool_timeout,
         )
 
@@ -105,6 +122,7 @@ class TelegramBot:
             .token(TELEGRAM_BOT_TOKEN)
             .request(self._request)
             .get_updates_request(self._get_updates_request)
+            .concurrent_updates(ptb_concurrent)
             .build()
         )
 
@@ -158,21 +176,20 @@ class TelegramBot:
 
     async def enqueue_webhook_update(self, payload: dict[str, Any]) -> str:
         """
-        Reçoit une update webhook déjà authentifiée :
-        - 'duplicate' : update_id déjà vu (répondre 200 OK).
-        - 'processed' : traitée immédiatement.
-        - 'queued'    : mise en file bornée pendant STARTING (répondre 200 OK).
-        - 'queue_full': file saturée (répondre 503 pour retry Telegram).
+        Point d'entrée PASSIF du webhook HTTP :
+        - ne traite JAMAIS la commande en ligne ;
+        - déduplique `update_id` de façon bornée ;
+        - place la mise à jour dans la file asynchrone bornée FIFO en mémoire ;
+        - retourne immédiatement 'duplicate', 'queued' ou 'queue_full' (HTTP 503).
+
+        NOTE : la file est en mémoire vive (sans broker externe) : un HTTP 200 confirme
+        l'acceptation en mémoire et ne garantit pas la persistance face à un crash brutal / SIGKILL.
         """
         raw_uid = payload.get("update_id") if isinstance(payload, dict) else None
         update_id: int | None = raw_uid if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) else None
         if self._is_duplicate_update(update_id):
             logger.debug("Telegram webhook update dupliquée ignorée (update_id=%s).", update_id)
             return "duplicate"
-
-        if self._webhook_ready and self._initialized and self.application.running:
-            await self.process_webhook_update(payload)
-            return "processed"
 
         try:
             self._pending_updates.put_nowait(payload)
@@ -188,14 +205,80 @@ class TelegramBot:
             logger.warning("Telegram webhook queue saturée : retour 503 demandé pour retry.")
             return "queue_full"
 
+    async def _run_single_update(self, payload: dict[str, Any]) -> None:
+        """Exécute une update en tâche bornée par le sémaphore de concurrence."""
+        try:
+            await self.process_webhook_update(payload)
+        except Exception as exc:
+            logger.error("Erreur lors du traitement d'une update Telegram : %s", exc, exc_info=True)
+        finally:
+            self._webhook_semaphore.release()
+
+    def _spawn_update_task(self, payload: dict[str, Any]) -> asyncio.Task[None]:
+        task = asyncio.create_task(self._run_single_update(payload))
+        self._active_update_tasks.add(task)
+        task.add_done_callback(self._active_update_tasks.discard)
+        return task
+
+    async def _webhook_worker_loop(self) -> None:
+        """Worker asynchrone indépendant qui dépile la file webhook en FIFO."""
+        while not self._webhook_stopping:
+            from_buffer = False
+            if self._requeue_buffer:
+                payload = self._requeue_buffer.popleft()
+                from_buffer = True
+            else:
+                try:
+                    payload = await self._pending_updates.get()
+                except asyncio.CancelledError:
+                    break
+            try:
+                await self._webhook_semaphore.acquire()
+                self._spawn_update_task(payload)
+            except asyncio.CancelledError:
+                # Préserve l'update déjà dépilée même si la file est strictement pleine (100/100)
+                if from_buffer:
+                    self._requeue_buffer.appendleft(payload)
+                else:
+                    try:
+                        self._pending_updates.put_nowait(payload)
+                    except asyncio.QueueFull:
+                        self._requeue_buffer.appendleft(payload)
+                        logger.warning(
+                            "File webhook pleine à l'annulation : update préservée dans le tampon de réinsertion."
+                        )
+                raise
+            finally:
+                if not from_buffer:
+                    self._pending_updates.task_done()
+
+    def start_webhook_worker(self) -> None:
+        """Démarre le worker asynchrone indépendant s'il n'est pas déjà actif."""
+        if self._webhook_worker_task is None or self._webhook_worker_task.done():
+            self._webhook_stopping = False
+            self._webhook_worker_task = asyncio.create_task(self._webhook_worker_loop())
+
     async def drain_pending_updates(self) -> int:
-        """Traite dans l'ordre FIFO les updates mises en file pendant STARTING."""
+        """Traite dans l'ordre FIFO les updates du tampon de réinsertion puis de la file."""
         processed = 0
+        while self._requeue_buffer:
+            payload = self._requeue_buffer.popleft()
+            try:
+                await self.process_webhook_update(payload)
+                processed += 1
+            except asyncio.CancelledError:
+                self._requeue_buffer.appendleft(payload)
+                raise
+            except Exception as exc:
+                logger.error("Erreur lors du traitement d'une update réinsérée : %s", exc, exc_info=True)
         while not self._pending_updates.empty():
             payload = self._pending_updates.get_nowait()
             try:
                 await self.process_webhook_update(payload)
                 processed += 1
+            except asyncio.CancelledError:
+                self._requeue_buffer.appendleft(payload)
+                raise
             except Exception as exc:
                 logger.error("Erreur lors du traitement d'une update en file : %s", exc, exc_info=True)
             finally:
@@ -270,10 +353,10 @@ class TelegramBot:
                     timeout=30.0,
                 )
                 self._webhook_ready = True
-                drained = await self.drain_pending_updates()
+                self.start_webhook_worker()
                 logger.info(
-                    "Telegram webhook enregistré (updates drainées=%d).",
-                    drained,
+                    "Telegram webhook enregistré (worker indépendant démarré, file=%d).",
+                    self._pending_updates.qsize(),
                 )
             except (TimedOut, NetworkError, asyncio.TimeoutError) as exc:
                 self._webhook_ready = False
@@ -311,12 +394,73 @@ class TelegramBot:
                     exc,
                 )
 
+    async def stop_accepting_updates(self) -> None:
+        """
+        Arrête le worker webhook, draine les updates acceptées en file/tampon et termine
+        ou annule explicitement toutes les tâches actives AVANT fermeture de l'Application/HTTPX.
+        """
+        self._webhook_stopping = True
+        self._webhook_ready = False
+
+        if self._webhook_worker_task is not None and not self._webhook_worker_task.done():
+            self._webhook_worker_task.cancel()
+            try:
+                await asyncio.wait_for(self._webhook_worker_task, timeout=5.0)
+            except asyncio.CancelledError:
+                pass
+            except asyncio.TimeoutError:
+                logger.warning("Timeout lors de l'arrêt du worker webhook Telegram.")
+            except Exception as exc:
+                logger.warning("Erreur lors de l'arrêt du worker webhook Telegram : %s", exc)
+        self._webhook_worker_task = None
+
+        # Drainage FIFO des mises à jour déjà acceptées (tampon de réinsertion + file mémoire)
+        if self._mode == "webhook" and (self._requeue_buffer or not self._pending_updates.empty()):
+            try:
+                await asyncio.wait_for(self.drain_pending_updates(), timeout=self._drain_timeout)
+            except asyncio.TimeoutError:
+                remaining_count = len(self._requeue_buffer) + self._pending_updates.qsize()
+                logger.warning(
+                    "Timeout (%.2fs) lors du drainage Telegram : %d update(s) en attente non traitée(s).",
+                    self._drain_timeout,
+                    remaining_count,
+                )
+            except Exception as exc:
+                logger.warning("Erreur lors du drainage final des updates Telegram : %s", exc)
+
+        # Attente bornée des tâches actives puis annulation explicite si timeout dépassé
+        if self._active_update_tasks:
+            pending_tasks = list(self._active_update_tasks)
+            try:
+                results = await asyncio.wait_for(
+                    asyncio.gather(*pending_tasks, return_exceptions=True),
+                    timeout=self._active_tasks_timeout,
+                )
+                for res in results:
+                    if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                        logger.warning("Tâche callback Telegram terminée avec erreur : %s", res)
+            except asyncio.TimeoutError:
+                still_running = [t for t in pending_tasks if not t.done()]
+                logger.warning(
+                    "Timeout (%.2fs) : annulation explicite de %d tâche(s) Telegram encore active(s).",
+                    self._active_tasks_timeout,
+                    len(still_running),
+                )
+                for task in still_running:
+                    task.cancel()
+                cancel_results = await asyncio.gather(*still_running, return_exceptions=True)
+                for res in cancel_results:
+                    if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                        logger.warning("Erreur pendant l'annulation d'une tâche Telegram : %s", res)
+
     async def stop(
         self,
     ) -> None:
         """
         Arrête proprement l'écoute et l'application Telegram sans bloquer.
         """
+        await self.stop_accepting_updates()
+
         try:
             if (
                 self.application.updater is not None
@@ -401,29 +545,33 @@ class TelegramBot:
 
         if data.startswith("manual_confirm:"):
             pending_id = data.split(":", 1)[1]
+            # Acquittement immédiat du clic Telegram AVANT l'exécution métier
+            try:
+                await query.answer("⏳ Traitement de votre confirmation…")
+            except Exception:
+                pass
             try:
                 outcome = await orchestrator.confirm_manual_signal(pending_id)
             except Exception:
                 logger.exception(
                     f"Erreur non récupérable lors de confirm_manual_signal(pending_id={pending_id})."
                 )
-                try:
-                    await query.answer(
-                        "⚠️ Erreur technique — l'entrée n'a PAS été envoyée.",
-                        show_alert=True,
-                    )
-                except Exception:
-                    pass
                 if query.message:
                     try:
-                        await query.edit_message_reply_markup(reply_markup=None)
+                        await query.edit_message_text(
+                            text=(
+                                f"{query.message.text}\n\n"
+                                "⚠️ <b>Erreur technique — l'entrée n'a PAS été envoyée.</b>"
+                            ),
+                            parse_mode="HTML",
+                            reply_markup=None,
+                        )
                     except Exception:
                         pass
                 return
 
             has_message = bool(getattr(outcome, "message", None))
             if bool(outcome):
-                await query.answer("✅ Signal confirmé et exécuté !")
                 if query.message:
                     try:
                         await query.edit_message_text(
@@ -435,10 +583,6 @@ class TelegramBot:
                         logger.error(f"Erreur lors de l'édition du message Telegram confirmé : {exc}")
             elif has_message:
                 outcome_message = outcome.message  # type: ignore[union-attr]
-                await query.answer(
-                    "⚠️ Entrée refusée — capital insuffisant ou nul.",
-                    show_alert=True,
-                )
                 if query.message:
                     try:
                         await query.edit_message_text(
@@ -449,7 +593,6 @@ class TelegramBot:
                     except Exception as exc:
                         logger.error(f"Erreur lors de l'édition du message Telegram de refus capital : {exc}")
             else:
-                await query.answer("⚠️ Entrée non valide — le signal n'est plus exécutable.", show_alert=True)
                 if query.message:
                     try:
                         await query.edit_message_text(
@@ -467,9 +610,12 @@ class TelegramBot:
 
         elif data.startswith("manual_reject:"):
             pending_id = data.split(":", 1)[1]
+            try:
+                await query.answer("⏳ Rejet en cours…")
+            except Exception:
+                pass
             rejected = await orchestrator.reject_manual_signal(pending_id)
             if rejected:
-                await query.answer("❌ Signal rejeté.")
                 if query.message:
                     try:
                         await query.edit_message_text(
@@ -480,7 +626,6 @@ class TelegramBot:
                     except Exception as exc:
                         logger.error(f"Erreur lors de l'édition du message Telegram rejeté : {exc}")
             else:
-                await query.answer("⚠️ Signal introuvable ou déjà expiré.", show_alert=True)
                 if query.message:
                     try:
                         await query.edit_message_reply_markup(reply_markup=None)

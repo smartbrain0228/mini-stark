@@ -115,7 +115,35 @@ class TelegramMenus:
         return InlineKeyboardMarkup(buttons)
 
     @staticmethod
-    def market_streams_menu() -> InlineKeyboardMarkup:
+    def slots_menu_for_env(env_code: str) -> InlineKeyboardMarkup:
+        """Menu de configuration strictement isolé pour un environnement (paper ou demo)."""
+        env_norm = env_code.strip().lower()
+        if env_norm == "paper":
+            target_slots = PAPER_SLOTS[:3]
+            icon = "📝"
+            label_env = "Paper Trading"
+        elif env_norm == "demo":
+            target_slots = DEMO_SLOTS[:3]
+            icon = "🧪"
+            label_env = "OKX Demo"
+        else:
+            return InlineKeyboardMarkup([
+                [InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home")],
+            ])
+
+        buttons: list[list[InlineKeyboardButton]] = []
+        for slot in target_slots:
+            buttons.append([
+                InlineKeyboardButton(
+                    f"{icon} {slot.slot_id}",
+                    callback_data=f"cfg_slot:{slot.slot_id}",
+                )
+            ])
+        buttons.append([
+            InlineKeyboardButton(f"🔙 {label_env}", callback_data=f"dash_env:{env_norm}"),
+            InlineKeyboardButton("🏠 Menu", callback_data="dash_home"),
+        ])
+        return InlineKeyboardMarkup(buttons)
         """
         Clavier pour la vue d'état des flux marché (Spot / Futures).
         """
@@ -198,14 +226,19 @@ class TelegramMenus:
                 InlineKeyboardButton("🔢 Positions Max", callback_data=f"cfg_edit:{slot_id}:max_pos"),
                 InlineKeyboardButton("🎯 Trades Max", callback_data=f"cfg_edit:{slot_id}:max_trades"),
             ],
+        ]
+        env_code = "paper" if slot_id.startswith("paper-") else "demo"
+        env_label = "Paper" if env_code == "paper" else "Demo"
+        keyboard.extend([
             [
                 InlineKeyboardButton("🔄 Actualiser", callback_data=f"cfg_slot:{slot_id}"),
-                InlineKeyboardButton("🔙 Liste des Slots", callback_data="cfg_list"),
+                InlineKeyboardButton(f"🔙 Slots {env_label}", callback_data=f"cfg_env:{env_code}"),
             ],
             [
-                InlineKeyboardButton("🎯 Fiche du Slot (Contrôles)", callback_data=f"dash_slot:{slot_id}"),
+                InlineKeyboardButton("🎯 Contrôles du Slot", callback_data=f"dash_slot:{slot_id}"),
+                InlineKeyboardButton("🏠 Menu", callback_data="dash_home"),
             ],
-        ]
+        ])
         if slot_id.startswith("paper-"):
             keyboard.insert(
                 4,
@@ -607,55 +640,82 @@ class TelegramMenus:
     @staticmethod
     def dashboard_menu() -> InlineKeyboardMarkup:
         """
-        Menu principal interactif Mini-Stark (PAPER & OKX DEMO — LIVE verrouillé).
+        Menu principal interactif Mini-Stark simplifié (mobile-first, LIVE verrouillé).
         """
         buttons = [
             [
-                InlineKeyboardButton("📝 PAPER", callback_data="dash_env:paper"),
-                InlineKeyboardButton("🧪 DEMO", callback_data="dash_env:demo"),
-            ],
-            [
                 InlineKeyboardButton("📊 Dashboard", callback_data="dash_home"),
-                InlineKeyboardButton("🎯 Slots", callback_data="dash_slots"),
+                InlineKeyboardButton("📈 Statistiques", callback_data="dash_stats"),
             ],
             [
-                InlineKeyboardButton("💰 Capital", callback_data="dash_capital"),
-                InlineKeyboardButton("⚠️ Risque", callback_data="dash_risk"),
+                InlineKeyboardButton("📝 Paper Trading", callback_data="dash_env:paper"),
+                InlineKeyboardButton("🧪 OKX Demo", callback_data="dash_env:demo"),
             ],
             [
-                InlineKeyboardButton("📈 Positions", callback_data="dash_positions:all"),
-                InlineKeyboardButton("📡 Streams", callback_data="dash_streams"),
-            ],
-            [
-                InlineKeyboardButton("⚙️ Configuration", callback_data="cfg_list"),
-                InlineKeyboardButton("📜 Trades", callback_data="dash_trades:today"),
-            ],
-            [
-                InlineKeyboardButton("🧠 Signaux", callback_data="dash_signals"),
-                InlineKeyboardButton("🩺 Santé", callback_data="dash_health"),
-            ],
-            [
+                InlineKeyboardButton("⚙️ Paramètres", callback_data="dash_settings"),
                 InlineKeyboardButton("🔄 Actualiser l'état / Flux", callback_data="dash_streams"),
-            ],
-            [
-                InlineKeyboardButton("🛑 Emergency Stop", callback_data="dash_emerg_prompt"),
             ],
         ]
         return InlineKeyboardMarkup(buttons)
 
     @staticmethod
     def environment_dashboard_menu(env_code: str) -> InlineKeyboardMarkup:
-        """Navigation dédiée pour un dashboard d'environnement (paper, demo)."""
+        """Navigation strictement isolée pour un environnement (paper ou demo)."""
         env_norm = env_code.lower()
         if env_norm not in ("paper", "demo"):
             env_norm = "paper"
+        env_label = "Paper" if env_norm == "paper" else "Demo"
         return InlineKeyboardMarkup([
             [
-                InlineKeyboardButton("🎯 Slots", callback_data=f"dash_slots_env:{env_norm}"),
-                InlineKeyboardButton("📈 Positions", callback_data=f"dash_positions:{env_norm}"),
+                InlineKeyboardButton(f"🎯 Slots {env_label}", callback_data=f"dash_slots_env:{env_norm}"),
+                InlineKeyboardButton(f"⚙️ Config {env_label}", callback_data=f"cfg_env:{env_norm}"),
+            ],
+            [
+                InlineKeyboardButton(f"📈 Stats {env_label}", callback_data=f"dash_stats_env:{env_norm}"),
+                InlineKeyboardButton(f"💼 Positions {env_label}", callback_data=f"dash_positions:{env_norm}"),
             ],
             [
                 InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_env:{env_norm}"),
+                InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+            ],
+        ])
+
+    @staticmethod
+    def statistics_menu(env_code: str | None = None) -> InlineKeyboardMarkup:
+        """Menu Statistiques (global ou strictement isolé à paper / demo)."""
+        if env_code in ("paper", "demo"):
+            env_label = "Paper" if env_code == "paper" else "Demo"
+            return InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(f"🔄 Actualiser", callback_data=f"dash_stats_env:{env_code}"),
+                    InlineKeyboardButton(f"🔙 {env_label}", callback_data=f"dash_env:{env_code}"),
+                ],
+                [
+                    InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+                ],
+            ])
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("📝 Stats Paper", callback_data="dash_stats_env:paper"),
+                InlineKeyboardButton("🧪 Stats Demo", callback_data="dash_stats_env:demo"),
+            ],
+            [
+                InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
+            ],
+        ])
+
+    @staticmethod
+    def settings_menu() -> InlineKeyboardMarkup:
+        """Menu Paramètres système simplifié."""
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🩺 Santé", callback_data="dash_health"),
+                InlineKeyboardButton("📡 Flux OKX", callback_data="dash_streams"),
+            ],
+            [
+                InlineKeyboardButton("🛑 Emergency Stop", callback_data="dash_emerg_prompt"),
+            ],
+            [
                 InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),
             ],
         ])
@@ -708,9 +768,11 @@ class TelegramMenus:
         if row:
             buttons.append(row)
 
+        env_label = "Paper" if env_name == "paper" else ("Demo" if env_name == "demo" else "Environnements")
+        back_cb = f"dash_env:{env_name}" if env_name in ("paper", "demo") else "dash_slots"
         buttons.append([
             InlineKeyboardButton("🔄 Actualiser", callback_data=f"dash_slots_env:{env_name}"),
-            InlineKeyboardButton("🔙 Environnements", callback_data="dash_slots"),
+            InlineKeyboardButton(f"🔙 {env_label}", callback_data=back_cb),
         ])
         buttons.append([
             InlineKeyboardButton("🏠 Menu Principal", callback_data="dash_home"),

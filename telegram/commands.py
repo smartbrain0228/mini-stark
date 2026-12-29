@@ -40,6 +40,10 @@ class CommandManager:
         self._system = SystemCommands(dashboard_manager=self._dashboard)
         self._trading = TradingCommands(dashboard_manager=self._dashboard)
         self._config = ConfigCommands()
+        self._config.bind_env_context(
+            getter=self._dashboard.get_active_env,
+            setter=self._dashboard.set_active_env,
+        )
         self._statistics = StatisticsCommands(dashboard_manager=self._dashboard)
         self._admin = AdminCommands(dashboard_manager=self._dashboard)
         self._capital = CapitalCommands()
@@ -99,6 +103,10 @@ class CommandManager:
         """Transmet l'instance SlotOrchestrator à ConfigCommands et DashboardManager."""
         self._config.set_orchestrator(orchestrator)
         self._dashboard.set_dependencies(orchestrator=orchestrator)
+
+    async def wait_for_background_syncs(self, timeout: float = 10.0) -> None:
+        """Attend la fin des synchronisations de configuration en arrière-plan avant arrêt."""
+        await self._config.wait_for_background_syncs(timeout=timeout)
 
     def set_websockets(
         self,

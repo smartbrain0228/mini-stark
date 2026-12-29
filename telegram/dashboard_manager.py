@@ -56,6 +56,34 @@ class DashboardManager:
         self._spot_gateway: Any | None = None
         self._spot_ws: Any | None = None
         self._futures_ws: Any | None = None
+        # Contexte d'environnement actif par utilisateur ('paper' ou 'demo') pour isolation stricte
+        self._active_env: dict[str, str] = {}
+
+    def get_active_env(self, user_id: int | str) -> str | None:
+        return self._active_env.get(str(user_id))
+
+    def set_active_env(self, user_id: int | str, env_code: str | None) -> None:
+        key = str(user_id)
+        if env_code in ("paper", "demo"):
+            self._active_env[key] = env_code
+        else:
+            self._active_env.pop(key, None)
+
+    def _validate_slot_context(self, user_id: int | str, slot_id: str) -> tuple[bool, str | None]:
+        """Vérifie qu'un slot appartient bien à l'environnement actif de l'utilisateur."""
+        if slot_id.startswith("paper-"):
+            slot_env = "paper"
+        elif slot_id.startswith("demo-"):
+            slot_env = "demo"
+        else:
+            return False, "🔒 Environnement LIVE strictement verrouillé dans Mini-Stark."
+        active_env = self.get_active_env(user_id)
+        if active_env in ("paper", "demo") and active_env != slot_env:
+            return (
+                False,
+                f"🔒 Slot {slot_id} inaccessible depuis le contexte {active_env.upper()}.",
+            )
+        return True, None
 
     def set_dependencies(
         self,
@@ -128,19 +156,22 @@ class DashboardManager:
         """Modifie le message Telegram de manière résiliente aux timeouts et erreurs transitoires."""
         for attempt in range(2):
             try:
-                await query.edit_message_text(
-                    text=text,
-                    parse_mode=parse_mode,
-                    reply_markup=reply_markup,
+                await asyncio.wait_for(
+                    query.edit_message_text(
+                        text=text,
+                        parse_mode=parse_mode,
+                        reply_markup=reply_markup,
+                    ),
+                    timeout=10.0,
                 )
                 return
             except BadRequest as e:
                 if "Message is not modified" in str(e):
                     return
                 raise
-            except (TimedOut, NetworkError) as e:
+            except (TimedOut, NetworkError, asyncio.TimeoutError) as e:
                 if attempt == 0:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.25)
                     continue
                 logger.warning(
                     f"Telegram _safe_edit_message : échec après timeout transitoire ({e})"
@@ -189,6 +220,10 @@ class DashboardManager:
         }
         return all(checks.values()), checks
 
+    async def _check_local_sqlite_health_async(self) -> tuple[bool, dict[str, bool]]:
+        """Exécute le contrôle SQLite lecture seule hors de la boucle asyncio."""
+        return await asyncio.to_thread(self._check_local_sqlite_health)
+
     @staticmethod
     def _extract_trade_pnl(trade: Any) -> float:
         """Lit le PnL d'un Trade (`net_pnl` prioritaire, puis fallback `pnl`)."""
@@ -206,8 +241,8 @@ class DashboardManager:
         """Construit le texte dynamique du Dashboard avec les données réelles."""
         uptime = self._format_uptime()
 
-        # État des bases SQLite locales (lecture seule)
-        sqlite_ok, _ = self._check_local_sqlite_health()
+        # État des bases SQLite locales (lecture seule hors boucle asyncio)
+        sqlite_ok, _ = await self._check_local_sqlite_health_async()
         db_icon = "🟢 En ligne" if sqlite_ok else "🔴 Indisponible"
 
         # État passerelle OKX Demo (vérification passive ; LIVE verrouillé)
@@ -902,8 +937,8 @@ class DashboardManager:
 
     async def show_health(self, update: Update) -> None:
         """Affiche le bilan de santé complet de tous les composants système."""
-        # 1. Bases SQLite locales (lecture seule)
-        sqlite_ok, db_checks = self._check_local_sqlite_health()
+        # 1. Bases SQLite locales (lecture seule hors boucle asyncio)
+        sqlite_ok, db_checks = await self._check_local_sqlite_health_async()
         sqlite_status = "🟢 En ligne" if sqlite_ok else "🔴 Indisponible"
         db_lines = [
             f"  • {name} : {'🟢 OK' if ok else '🔴 Indisponible'}"
@@ -1047,17 +1082,88 @@ class DashboardManager:
             return
 
         data = query.data
+        eff_user = getattr(update, "effective_user", None)
+        user_id = eff_user.id if eff_user is not None else "default"
 
         # 1. Navigation Dashboard
         if data == "dash_home":
+            self.set_active_env(user_id, None)
             await query.answer()
             await self.show_dashboard(update, context)
+
+        elif data == "dash_stats":
+            await query.answer()
+            text = (
+                "📈 <b>STATISTIQUES — MINI-STARK</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "Choisissez un environnement isolé :"
+            )
+            await self._safe_edit_message(
+                query,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=TelegramMenus.statistics_menu(),
+            )
+
+        elif data.startswith("dash_stats_env:"):
+            env_name = data.split(":", 1)[1].lower()
+            if env_name not in ("paper", "demo"):
+                await query.answer("🔒 Environnement LIVE strictement verrouillé dans Mini-Stark.", show_alert=True)
+                return
+            self.set_active_env(user_id, env_name)
+            await query.answer()
+            env_label = "PAPER TRADING" if env_name == "paper" else "OKX DEMO"
+            trades_count = 0
+            wins = 0
+            pnl_total = 0.0
+            if self._trade_repository is not None and hasattr(self._trade_repository, "get_closed_trades"):
+                try:
+                    closed = await self._trade_repository.get_closed_trades()
+                    for t in closed:
+                        t_mode = str(getattr(getattr(t, "trading_mode", None), "value", getattr(t, "trading_mode", ""))).lower()
+                        if t_mode == env_name:
+                            trades_count += 1
+                            pnl_val = self._extract_trade_pnl(t)
+                            pnl_total += pnl_val
+                            if pnl_val > 0:
+                                wins += 1
+                except Exception:
+                    pass
+            winrate = (wins / trades_count * 100.0) if trades_count > 0 else 0.0
+            text = (
+                f"📈 <b>STATISTIQUES — {env_label}</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"• Trades clôturés : <b>{trades_count}</b>\n"
+                f"• Winrate : <b>{winrate:.1f}%</b>\n"
+                f"• PnL cumulé : <b>{pnl_total:+.2f} USDT</b>\n"
+            )
+            await self._safe_edit_message(
+                query,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=TelegramMenus.statistics_menu(env_name),
+            )
+
+        elif data == "dash_settings":
+            await query.answer()
+            text = (
+                "⚙️ <b>PARAMÈTRES — MINI-STARK</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "Supervision système et sécurité :"
+            )
+            await self._safe_edit_message(
+                query,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=TelegramMenus.settings_menu(),
+            )
 
         elif data.startswith("dash_env:"):
             env_name = data.split(":", 1)[1]
             if env_name not in ("paper", "demo"):
                 await query.answer("🔒 Environnement LIVE strictement verrouillé dans Mini-Stark.", show_alert=True)
                 return
+            self.set_active_env(user_id, env_name)
             await query.answer()
             await self.show_environment_dashboard(query, env_name)
 
@@ -1071,11 +1177,16 @@ class DashboardManager:
             if env_name not in ("paper", "demo"):
                 await query.answer("🔒 Environnement LIVE strictement verrouillé dans Mini-Stark.", show_alert=True)
                 return
+            self.set_active_env(user_id, env_name)
             await query.answer()
             await self.show_slots_list(query, env_name)
 
         elif data.startswith("dash_slot:"):
             slot_id = data.split(":", 1)[1]
+            ok, err = self._validate_slot_context(user_id, slot_id)
+            if not ok:
+                await query.answer(err or "Action refusée.", show_alert=True)
+                return
             await query.answer()
             await self.show_slot_detail(query, slot_id)
 
@@ -1086,6 +1197,10 @@ class DashboardManager:
                 await query.answer("Format invalide.", show_alert=True)
                 return
             slot_id, action = parts[1], parts[2]
+            ok, err = self._validate_slot_context(user_id, slot_id)
+            if not ok:
+                await query.answer(err or "Action refusée.", show_alert=True)
+                return
             await query.answer()
             await self.prompt_slot_action(query, slot_id, action)
 
@@ -1095,6 +1210,10 @@ class DashboardManager:
                 await query.answer("Format invalide.", show_alert=True)
                 return
             slot_id, action = parts[1], parts[2]
+            ok, err = self._validate_slot_context(user_id, slot_id)
+            if not ok:
+                await query.answer(err or "Action refusée.", show_alert=True)
+                return
             await self.execute_slot_action(query, slot_id, action)
 
         # 4. Positions & Clôture manuelle
@@ -1110,6 +1229,10 @@ class DashboardManager:
                 await query.answer("Format invalide.", show_alert=True)
                 return
             slot_id, symbol = parts[1], parts[2]
+            ok, err = self._validate_slot_context(user_id, slot_id)
+            if not ok:
+                await query.answer(err or "Action refusée.", show_alert=True)
+                return
             await query.answer()
             await self.prompt_close_position(query, slot_id, symbol)
 
@@ -1119,13 +1242,21 @@ class DashboardManager:
                 await query.answer("Format invalide.", show_alert=True)
                 return
             slot_id, symbol = parts[1], parts[2]
+            ok, err = self._validate_slot_context(user_id, slot_id)
+            if not ok:
+                await query.answer(err or "Action refusée.", show_alert=True)
+                return
             await self.execute_close_position(query, slot_id, symbol)
 
         elif data.startswith("dash_slot_pos:"):
             slot_id = data.split(":", 1)[1]
+            ok, err = self._validate_slot_context(user_id, slot_id)
+            if not ok:
+                await query.answer(err or "Action refusée.", show_alert=True)
+                return
             await query.answer()
-            # Affiche les positions filtrées pour ce slot
-            await self.show_positions_callback(query, "all")
+            slot_env = "paper" if slot_id.startswith("paper-") else "demo"
+            await self.show_positions_callback(query, slot_env)
 
         # 5. Signaux
         elif data == "dash_signals":

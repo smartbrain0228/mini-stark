@@ -72,6 +72,136 @@ class ConfigCommands:
         self._drafts: dict[str, SlotConfig] = {}
         # Suivi des saisies texte personnalisées en attente : key = str(user_id) -> {"slot_id": slot_id, "field": field}
         self._pending_input: dict[str, dict[str, str]] = {}
+        # Verrous par slot pour sérialiser les mutations concurrentes de brouillon sans bloquer les autres slots
+        self._slot_locks: dict[str, asyncio.Lock] = {}
+        # Verrous et tâches de synchronisation arrière-plan (OKX WS/REST + worker)
+        self._sync_locks: dict[str, asyncio.Lock] = {}
+        self._sync_tasks: set[asyncio.Task[Any]] = set()
+        # Contexte d'environnement actif partagé avec DashboardManager ('paper' ou 'demo')
+        self._local_active_env: dict[str, str] = {}
+        self._env_getter: Any | None = None
+        self._env_setter: Any | None = None
+
+    def bind_env_context(self, *, getter: Any, setter: Any) -> None:
+        self._env_getter = getter
+        self._env_setter = setter
+
+    def _get_active_env(self, user_id: int | str) -> str | None:
+        if callable(self._env_getter):
+            return self._env_getter(user_id)
+        return self._local_active_env.get(str(user_id))
+
+    def _set_active_env(self, user_id: int | str, env_code: str | None) -> None:
+        if callable(self._env_setter):
+            self._env_setter(user_id, env_code)
+            return
+        key = str(user_id)
+        if env_code in ("paper", "demo"):
+            self._local_active_env[key] = env_code
+        else:
+            self._local_active_env.pop(key, None)
+
+    def _validate_slot_env_context(self, user_id: int | str, slot_id: str) -> tuple[bool, str | None]:
+        if slot_id.startswith("paper-"):
+            slot_env = "paper"
+        elif slot_id.startswith("demo-"):
+            slot_env = "demo"
+        else:
+            return False, "🔒 Environnement LIVE strictement verrouillé dans Mini-Stark."
+        active_env = self._get_active_env(user_id)
+        if active_env in ("paper", "demo") and active_env != slot_env:
+            return (
+                False,
+                f"🔒 Slot {slot_id} inaccessible depuis le contexte {active_env.upper()}.",
+            )
+        return True, None
+
+    def _get_slot_lock(self, slot_id: str) -> asyncio.Lock:
+        lock = self._slot_locks.get(slot_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._slot_locks[slot_id] = lock
+        return lock
+
+    def _get_sync_lock(self, slot_id: str) -> asyncio.Lock:
+        lock = self._sync_locks.get(slot_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._sync_locks[slot_id] = lock
+        return lock
+
+    async def wait_for_background_syncs(self, timeout: float = 10.0) -> None:
+        """Attend la fin des tâches de synchronisation arrière-plan (shutdown/tests)."""
+        if not self._sync_tasks:
+            return
+        tasks = list(self._sync_tasks)
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=timeout)
+
+    async def _background_sync_slot(
+        self,
+        *,
+        slot: Slot,
+        reloaded: SlotConfig,
+        query: Any,
+        paper_notice: str,
+        executed_count: int,
+    ) -> None:
+        """Synchronise registre, WebSockets OKX et MarketStrategyWorker hors du chemin critique Telegram."""
+        slot_id = slot.slot_id
+        sync_errors: list[str] = []
+        async with self._get_sync_lock(slot_id):
+            if self._registry is not None:
+                try:
+                    self._registry.update_slot(slot, reloaded)
+                    if self._spot_ws is not None and self._spot_ws.is_connected:
+                        await self._spot_ws.sync_subscriptions()
+                    if self._futures_ws is not None and self._futures_ws.is_connected:
+                        await self._futures_ws.sync_subscriptions()
+                except Exception as reg_err:
+                    sync_errors.append(f"flux OKX: {reg_err}")
+                    logger.warning(
+                        f"Telegram cfg_save (bg) : impossible d'actualiser le registre de flux pour {slot_id} ({reg_err})"
+                    )
+
+            if self._worker is not None:
+                try:
+                    await self._worker.reconfigure_slot(slot, reloaded)
+                except Exception as worker_err:
+                    sync_errors.append(f"worker: {worker_err}")
+                    logger.warning(
+                        f"Telegram cfg_save (bg) : impossible de reconfigurer le worker pour {slot_id} ({worker_err})"
+                    )
+
+        if sync_errors:
+            status_header = (
+                "⚠️ <b>CONFIGURATION ENREGISTRÉE — SYNCHRONISATION PARTIELLE</b>\n"
+                f"<i>Erreur(s) : {'; '.join(sync_errors)}</i>\n"
+            )
+        else:
+            status_header = (
+                "✅ <b>CONFIGURATION ENREGISTRÉE ET SYNCHRONISÉE !</b>\n"
+            )
+        try:
+            await self._safe_edit_message(
+                query,
+                text=(
+                    status_header
+                    + paper_notice
+                    + "\n"
+                    + self._format_slot_display(
+                        slot=slot,
+                        config=reloaded,
+                        is_draft=False,
+                        executed_count=executed_count,
+                    )
+                ),
+                parse_mode="HTML",
+                reply_markup=TelegramMenus.slot_details_menu(slot_id),
+            )
+        except Exception as edit_err:
+            logger.debug(
+                f"Telegram cfg_save (bg) : mise à jour finale du message ignorée pour {slot_id} ({edit_err})"
+            )
 
     @staticmethod
     def _clone_config(current_config: SlotConfig, **overrides: Any) -> SlotConfig:
@@ -173,19 +303,22 @@ class ConfigCommands:
         """Modifie le message Telegram avec gestion robuste des timeouts et de 'Message is not modified'."""
         for attempt in range(2):
             try:
-                await query.edit_message_text(
-                    text=text,
-                    parse_mode=parse_mode,
-                    reply_markup=reply_markup,
+                await asyncio.wait_for(
+                    query.edit_message_text(
+                        text=text,
+                        parse_mode=parse_mode,
+                        reply_markup=reply_markup,
+                    ),
+                    timeout=10.0,
                 )
                 return
             except BadRequest as e:
                 if "Message is not modified" in str(e):
                     return
                 raise
-            except (TimedOut, NetworkError) as e:
+            except (TimedOut, NetworkError, asyncio.TimeoutError) as e:
                 if attempt == 0:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.25)
                     continue
                 logger.warning(
                     f"Telegram _safe_edit_message : échec après timeout transitoire ({e})"
@@ -629,56 +762,57 @@ class ConfigCommands:
         raw_text = update.message.text.strip().replace(",", ".")
         slot = get_slot(slot_id)
         draft_key = self._get_draft_key(user_id, slot_id)
-        current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
 
         try:
-            if field == "capital":
-                val = float(raw_text)
-                if not math.isfinite(val) or val <= 0:
-                    raise ValueError("Le capital maximum doit être un nombre fini strictement positif.")
-                draft_config = self._clone_config(current_config, capital_max=val)
-            elif field == "htf":
-                await self._safe_edit_message(
-                    query,
-                    text=f"📈 <b>Choisir le timeframe supérieur (HTF) pour {slot_id} :</b>",
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.htf_choices_menu(slot_id),
-                )
-            elif field == "ltf":
-                await self._safe_edit_message(
-                    query,
-                    text=f"📉 <b>Choisir le timeframe inférieur (LTF) pour {slot_id} :</b>",
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.ltf_choices_menu(slot_id),
-                )
-            elif field == "paper_capital":
-                val = float(raw_text)
-                if not math.isfinite(val) or val <= 0:
-                    raise ValueError("Le capital initial Paper doit être un nombre fini strictement positif.")
-                draft_config = self._clone_config(current_config, paper_initial_capital=val)
-            elif field == "risk_val":
-                val = float(raw_text)
-                draft_config = self._clone_config(current_config, risk_max=val)
-            elif field == "max_trades":
-                if "." in raw_text:
-                    raise TypeError("max_trades doit être un entier (int) ou None")
-                val = int(raw_text)
-                draft_config = self._clone_config(current_config, max_trades=val)
-            elif field == "leverage":
-                if "." in raw_text:
-                    raise TypeError("leverage_max doit être un entier (int)")
-                val = int(raw_text)
-                draft_config = self._clone_config(current_config, leverage_max=val)
-            elif field == "sl_tf":
-                val = raw_text.lower()
-                draft_config = self._clone_config(current_config, stop_loss_monitor_timeframe=val)
-            else:
-                return False
+            async with self._get_slot_lock(slot_id):
+                current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
+                if field == "capital":
+                    val = float(raw_text)
+                    if not math.isfinite(val) or val <= 0:
+                        raise ValueError("Le capital maximum doit être un nombre fini strictement positif.")
+                    draft_config = self._clone_config(current_config, capital_max=val)
+                elif field == "htf":
+                    await self._safe_edit_message(
+                        query,
+                        text=f"📈 <b>Choisir le timeframe supérieur (HTF) pour {slot_id} :</b>",
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.htf_choices_menu(slot_id),
+                    )
+                elif field == "ltf":
+                    await self._safe_edit_message(
+                        query,
+                        text=f"📉 <b>Choisir le timeframe inférieur (LTF) pour {slot_id} :</b>",
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.ltf_choices_menu(slot_id),
+                    )
+                elif field == "paper_capital":
+                    val = float(raw_text)
+                    if not math.isfinite(val) or val <= 0:
+                        raise ValueError("Le capital initial Paper doit être un nombre fini strictement positif.")
+                    draft_config = self._clone_config(current_config, paper_initial_capital=val)
+                elif field == "risk_val":
+                    val = float(raw_text)
+                    draft_config = self._clone_config(current_config, risk_max=val)
+                elif field == "max_trades":
+                    if "." in raw_text:
+                        raise TypeError("max_trades doit être un entier (int) ou None")
+                    val = int(raw_text)
+                    draft_config = self._clone_config(current_config, max_trades=val)
+                elif field == "leverage":
+                    if "." in raw_text:
+                        raise TypeError("leverage_max doit être un entier (int)")
+                    val = int(raw_text)
+                    draft_config = self._clone_config(current_config, leverage_max=val)
+                elif field == "sl_tf":
+                    val = raw_text.lower()
+                    draft_config = self._clone_config(current_config, stop_loss_monitor_timeframe=val)
+                else:
+                    return False
 
-            self._drafts[draft_key] = draft_config
-            self._pending_input.pop(str(user_id), None)
+                self._drafts[draft_key] = draft_config
+                self._pending_input.pop(str(user_id), None)
+                executed_count = await self._count_executed_trades_for_slot(slot)
 
-            executed_count = await self._count_executed_trades_for_slot(slot)
             is_live = slot.trading_mode == TradingEnvironment.LIVE
             summary_text = self._format_slot_display(
                 slot=slot,
@@ -719,13 +853,43 @@ class ConfigCommands:
             await query.answer("Accès non autorisé.", show_alert=True)
             return
 
-        await query.answer()
         data = query.data
         user_id = update.effective_user.id if update.effective_user else "default"
+
+        # Vérification stricte de l'isolation environnementale sur tous les callbacks de slot
+        if data.startswith(("cfg_slot:", "cfg_prompt:", "cfg_edit:", "cfg_toggle:", "cfg_set:", "cfg_save:", "cfg_cancel:")):
+            parts = data.split(":")
+            if len(parts) >= 2:
+                ok_env, env_err = self._validate_slot_env_context(user_id, parts[1])
+                if not ok_env:
+                    await query.answer(env_err or "Action refusée.", show_alert=True)
+                    return
+
+        await query.answer()
 
         # Toute action par bouton annule une saisie texte précédente en attente
         if not data.startswith("cfg_prompt:"):
             self.cancel_waiting_input(user_id)
+
+        # 0. Menu de configuration isolé par environnement : cfg_env:<paper|demo>
+        if data.startswith("cfg_env:"):
+            env_name = data.split(":", 1)[1].lower()
+            if env_name not in ("paper", "demo"):
+                await query.answer("🔒 Environnement LIVE strictement verrouillé dans Mini-Stark.", show_alert=True)
+                return
+            self._set_active_env(user_id, env_name)
+            label = "PAPER TRADING (3 slots isolés)" if env_name == "paper" else "OKX DEMO (3 slots isolés)"
+            await self._safe_edit_message(
+                query,
+                text=(
+                    f"⚙️ <b>CONFIGURATION — {label}</b>\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    "Sélectionnez un slot à configurer :"
+                ),
+                parse_mode="HTML",
+                reply_markup=TelegramMenus.slots_menu_for_env(env_name),
+            )
+            return
 
         # 1. Retour à la liste des slots
         if data == "cfg_list":
@@ -941,69 +1105,70 @@ class ConfigCommands:
             _, slot_id, toggle_field = data.split(":", 2)
             slot = get_slot(slot_id)
             draft_key = self._get_draft_key(user_id, slot_id)
-            current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
+            async with self._get_slot_lock(slot_id):
+                current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
 
-            # Cloner pour modification dans le draft
-            tp_sl_mode = current_config.tp_sl_mode
-            be_enabled = current_config.break_even_enabled
-            trail_enabled = current_config.trailing_stop_enabled
-            dsl = current_config.dynamic_stop_loss_enabled
-            dtp = current_config.dynamic_take_profit_enabled
+                # Cloner pour modification dans le draft
+                tp_sl_mode = current_config.tp_sl_mode
+                be_enabled = current_config.break_even_enabled
+                trail_enabled = current_config.trailing_stop_enabled
+                dsl = current_config.dynamic_stop_loss_enabled
+                dtp = current_config.dynamic_take_profit_enabled
 
-            if toggle_field == "dsl":
-                dsl = not dsl
-                be_enabled = dsl
-                trail_enabled = dsl
-                tp_sl_mode = "DYNAMIC" if (dsl or dtp) else "FIXED"
-            elif toggle_field == "be":
-                be_enabled = not be_enabled
-                if not be_enabled:
-                    trail_enabled = False
-                dsl = be_enabled or trail_enabled
-            elif toggle_field == "trail":
-                trail_enabled = not trail_enabled
-                dsl = be_enabled or trail_enabled
-            elif toggle_field == "dtp":
-                dtp = not dtp
+                if toggle_field == "dsl":
+                    dsl = not dsl
+                    be_enabled = dsl
+                    trail_enabled = dsl
+                    tp_sl_mode = "DYNAMIC" if (dsl or dtp) else "FIXED"
+                elif toggle_field == "be":
+                    be_enabled = not be_enabled
+                    if not be_enabled:
+                        trail_enabled = False
+                    dsl = be_enabled or trail_enabled
+                elif toggle_field == "trail":
+                    trail_enabled = not trail_enabled
+                    dsl = be_enabled or trail_enabled
+                elif toggle_field == "dtp":
+                    dtp = not dtp
 
-            executed_count = await self._count_executed_trades_for_slot(slot)
+                executed_count = await self._count_executed_trades_for_slot(slot)
 
-            try:
-                draft_config = self._clone_config(
-                    current_config,
-                    dynamic_stop_loss_enabled=dsl,
-                    dynamic_take_profit_enabled=dtp,
-                    tp_sl_mode=tp_sl_mode,
-                    break_even_enabled=be_enabled,
-                    trailing_stop_enabled=trail_enabled,
-                )
-                self._drafts[draft_key] = draft_config
-                summary_text = self._format_slot_display(
-                    slot=slot,
-                    config=draft_config,
-                    is_draft=True,
-                    executed_count=executed_count,
-                )
-                is_live = slot.trading_mode == TradingEnvironment.LIVE
-                await self._safe_edit_message(
-                    query,
-                    text=summary_text + "\n❓ <b>Confirmer la sauvegarde ?</b>",
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.confirmation_menu(slot_id, is_live=is_live),
-                )
-            except Exception as e:
-                err_text = self._format_slot_display(
-                    slot=slot,
-                    config=current_config,
-                    error_msg=str(e),
-                    executed_count=executed_count,
-                )
-                await self._safe_edit_message(
-                    query,
-                    text=err_text,
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.slot_details_menu(slot_id),
-                )
+                try:
+                    draft_config = self._clone_config(
+                        current_config,
+                        dynamic_stop_loss_enabled=dsl,
+                        dynamic_take_profit_enabled=dtp,
+                        tp_sl_mode=tp_sl_mode,
+                        break_even_enabled=be_enabled,
+                        trailing_stop_enabled=trail_enabled,
+                    )
+                    self._drafts[draft_key] = draft_config
+                    summary_text = self._format_slot_display(
+                        slot=slot,
+                        config=draft_config,
+                        is_draft=True,
+                        executed_count=executed_count,
+                    )
+                    is_live = slot.trading_mode == TradingEnvironment.LIVE
+                    await self._safe_edit_message(
+                        query,
+                        text=summary_text + "\n❓ <b>Confirmer la sauvegarde ?</b>",
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.confirmation_menu(slot_id, is_live=is_live),
+                    )
+                except Exception as e:
+                    err_text = self._format_slot_display(
+                        slot=slot,
+                        config=current_config,
+                        error_msg=str(e),
+                        executed_count=executed_count,
+                    )
+                    await self._safe_edit_message(
+                        query,
+                        text=err_text,
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                    )
             return
 
         # 5. Application d'une nouvelle valeur : cfg_set:<slot_id>:<field>:<val>
@@ -1014,97 +1179,273 @@ class ConfigCommands:
             val = parts[3]
             slot = get_slot(slot_id)
             draft_key = self._get_draft_key(user_id, slot_id)
-            current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
+            async with self._get_slot_lock(slot_id):
+                current_config = self._drafts.get(draft_key) or await self._get_or_init_slot_config(slot)
 
-            asset_sym = current_config.asset_symbol
-            strat = current_config.strategy
-            strat_tf = current_config.strategy_timeframe_profile
-            tf_roles = current_config.timeframe_roles
-            mode = current_config.execution_mode
-            cap = current_config.capital_max
-            r_type = current_config.risk_type
-            r_val = current_config.risk_max
-            lev = current_config.leverage_max
-            max_pos = current_config.max_positions
-            max_tr = current_config.max_trades
-            dsl = current_config.dynamic_stop_loss_enabled
-            dtp = current_config.dynamic_take_profit_enabled
-            tp_sl_mode = current_config.tp_sl_mode
-            be_enabled = current_config.break_even_enabled
-            trail_enabled = current_config.trailing_stop_enabled
-            paper_init_cap = current_config.paper_initial_capital
-            sl_tf = current_config.stop_loss_monitor_timeframe
-            tp_tf = current_config.take_profit_monitor_timeframe
+                asset_sym = current_config.asset_symbol
+                strat = current_config.strategy
+                strat_tf = current_config.strategy_timeframe_profile
+                tf_roles = current_config.timeframe_roles
+                mode = current_config.execution_mode
+                cap = current_config.capital_max
+                r_type = current_config.risk_type
+                r_val = current_config.risk_max
+                lev = current_config.leverage_max
+                max_pos = current_config.max_positions
+                max_tr = current_config.max_trades
+                dsl = current_config.dynamic_stop_loss_enabled
+                dtp = current_config.dynamic_take_profit_enabled
+                tp_sl_mode = current_config.tp_sl_mode
+                be_enabled = current_config.break_even_enabled
+                trail_enabled = current_config.trailing_stop_enabled
+                paper_init_cap = current_config.paper_initial_capital
+                sl_tf = current_config.stop_loss_monitor_timeframe
+                tp_tf = current_config.take_profit_monitor_timeframe
 
-            if field == "asset":
-                chosen_asset = get_asset(val)
-                asset_sym = chosen_asset.symbol
+                if field == "asset":
+                    chosen_asset = get_asset(val)
+                    asset_sym = chosen_asset.symbol
 
-                # Règle OKX Demo : interdire le même instrument simultanément sur plusieurs slots DEMO.
-                # Règle Paper Trading : autoriser le même actif sur plusieurs slots PAPER.
-                if slot.trading_mode == TradingEnvironment.DEMO:
-                    from core.slot_registry import DEMO_SLOTS
-                    from market.okx_market_data import okx_inst_id
-                    from market.subscriptions import MarketType
+                    # Règle OKX Demo : interdire le même instrument simultanément sur plusieurs slots DEMO.
+                    # Règle Paper Trading : autoriser le même actif sur plusieurs slots PAPER.
+                    if slot.trading_mode == TradingEnvironment.DEMO:
+                        from core.slot_registry import DEMO_SLOTS
+                        from market.okx_market_data import okx_inst_id
+                        from market.subscriptions import MarketType
 
-                    target_inst = okx_inst_id(MarketType.FUTURES, asset_sym)
-                    for other_slot in DEMO_SLOTS:
-                        if other_slot.slot_id == slot.slot_id:
-                            continue
-                        other_cfg = await self._repository.get(slot=other_slot)
-                        if other_cfg is None:
-                            continue
-                        other_inst = okx_inst_id(MarketType.FUTURES, other_cfg.asset_symbol)
-                        if other_inst == target_inst:
-                            executed_count = await self._count_executed_trades_for_slot(slot)
-                            err_msg = (
-                                f"Actif refusé en OKX Demo : {asset_sym} ({target_inst}) est déjà "
-                                f"sélectionné dans le slot {other_slot.slot_id}. "
-                                f"Chaque slot OKX Demo doit utiliser un instrument distinct."
-                            )
-                            err_text = self._format_slot_display(
-                                slot=slot,
-                                config=current_config,
-                                error_msg=err_msg,
-                                executed_count=executed_count,
-                            )
-                            await self._safe_edit_message(
-                                query,
-                                text=err_text,
-                                parse_mode="HTML",
-                                reply_markup=TelegramMenus.slot_details_menu(slot_id),
-                            )
-                            return
-            elif field == "strategy":
-                if val == "strategy_3":
-                    await query.answer(
-                        "🚧 Strategy_3 est un emplacement réservé non implémenté.",
-                        show_alert=True,
+                        target_inst = okx_inst_id(MarketType.FUTURES, asset_sym)
+                        for other_slot in DEMO_SLOTS:
+                            if other_slot.slot_id == slot.slot_id:
+                                continue
+                            other_cfg = await self._repository.get(slot=other_slot)
+                            if other_cfg is None:
+                                continue
+                            other_inst = okx_inst_id(MarketType.FUTURES, other_cfg.asset_symbol)
+                            if other_inst == target_inst:
+                                executed_count = await self._count_executed_trades_for_slot(slot)
+                                err_msg = (
+                                    f"Actif refusé en OKX Demo : {asset_sym} ({target_inst}) est déjà "
+                                    f"sélectionné dans le slot {other_slot.slot_id}. "
+                                    f"Chaque slot OKX Demo doit utiliser un instrument distinct."
+                                )
+                                err_text = self._format_slot_display(
+                                    slot=slot,
+                                    config=current_config,
+                                    error_msg=err_msg,
+                                    executed_count=executed_count,
+                                )
+                                await self._safe_edit_message(
+                                    query,
+                                    text=err_text,
+                                    parse_mode="HTML",
+                                    reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                                )
+                                return
+                elif field == "strategy":
+                    if val == "strategy_3":
+                        await query.answer(
+                            "🚧 Strategy_3 est un emplacement réservé non implémenté.",
+                            show_alert=True,
+                        )
+                        return
+                    strat = get_strategy(val)
+                elif field == "strat_tf":
+                    strat_tf = get_profile(int(val))
+                    from core.models.timeframe_roles import TimeframeRoleConfig
+                    tf_roles = TimeframeRoleConfig.from_legacy_profile(strat_tf)
+                elif field in ("htf", "ltf"):
+                    from core.models.timeframe_roles import (
+                        TIMEFRAME_MINUTES,
+                        TimeframeRoleConfig,
+                        validate_timeframe,
                     )
-                    return
-                strat = get_strategy(val)
-            elif field == "strat_tf":
-                strat_tf = get_profile(int(val))
-                from core.models.timeframe_roles import TimeframeRoleConfig
-                tf_roles = TimeframeRoleConfig.from_legacy_profile(strat_tf)
-            elif field in ("htf", "ltf"):
-                from core.models.timeframe_roles import (
-                    TIMEFRAME_MINUTES,
-                    TimeframeRoleConfig,
-                    validate_timeframe,
-                )
-                from market.okx_market_data import TIMEFRAME_TO_BAR
+                    from market.okx_market_data import TIMEFRAME_TO_BAR
+
+                    try:
+                        chosen_tf = validate_timeframe(val)
+                    except (ValueError, TypeError):
+                        chosen_tf = ""
+                    if not chosen_tf or chosen_tf not in TIMEFRAME_TO_BAR:
+                        executed_count = await self._count_executed_trades_for_slot(slot)
+                        err_text = self._format_slot_display(
+                            slot=slot,
+                            config=current_config,
+                            error_msg=f"Timeframe '{val}' non supporté par OKX.",
+                            executed_count=executed_count,
+                        )
+                        await self._safe_edit_message(
+                            query,
+                            text=err_text,
+                            parse_mode="HTML",
+                            reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                        )
+                        return
+
+                    cur_htf = (
+                        current_config.timeframe_roles.get("context")
+                        if current_config.timeframe_roles is not None
+                        else current_config.strategy_timeframe_profile.htf
+                    )
+                    cur_ltf = (
+                        current_config.timeframe_roles.get("entry")
+                        if current_config.timeframe_roles is not None
+                        else current_config.strategy_timeframe_profile.ltf
+                    )
+                    new_htf = chosen_tf if field == "htf" else cur_htf
+                    new_ltf = chosen_tf if field == "ltf" else cur_ltf
+
+                    if TIMEFRAME_MINUTES[new_htf] <= TIMEFRAME_MINUTES[new_ltf]:
+                        executed_count = await self._count_executed_trades_for_slot(slot)
+                        err_text = self._format_slot_display(
+                            slot=slot,
+                            config=current_config,
+                            error_msg=(
+                                f"Combinaison invalide : HTF ({new_htf.upper()}) doit être "
+                                f"strictement supérieur à LTF ({new_ltf.upper()})."
+                            ),
+                            executed_count=executed_count,
+                        )
+                        await self._safe_edit_message(
+                            query,
+                            text=err_text,
+                            parse_mode="HTML",
+                            reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                        )
+                        return
+
+                    tf_roles = TimeframeRoleConfig(
+                        roles={
+                            "context": new_htf,
+                            "liquidity": new_ltf,
+                            "structure": new_ltf,
+                            "entry": new_ltf,
+                        },
+                        trigger_role="entry",
+                    )
+                    strat_tf = None
+                elif field == "mode":
+                    mode = TradingMode(val)
+                elif field == "capital":
+                    cap = float(val)
+                elif field == "htf":
+                    await self._safe_edit_message(
+                        query,
+                        text=f"📈 <b>Choisir le timeframe supérieur (HTF) pour {slot_id} :</b>",
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.htf_choices_menu(slot_id),
+                    )
+                elif field == "ltf":
+                    await self._safe_edit_message(
+                        query,
+                        text=f"📉 <b>Choisir le timeframe inférieur (LTF) pour {slot_id} :</b>",
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.ltf_choices_menu(slot_id),
+                    )
+                elif field == "paper_capital":
+                    parsed_pc = float(val)
+                    if not math.isfinite(parsed_pc) or parsed_pc <= 0:
+                        raise ValueError("Le capital initial Paper doit être un nombre fini strictement positif.")
+                    paper_init_cap = parsed_pc
+                    self._pending_input.pop(str(user_id), None)
+                elif field == "risk_type":
+                    r_type = RiskType(val)
+                    # Réajuster par défaut à une valeur standard valide pour le type
+                    r_val = 10.0 if r_type == RiskType.FIXED else 1.0
+                elif field == "risk_val":
+                    r_val = float(val)
+                elif field == "leverage":
+                    lev = int(val)
+                elif field == "max_pos":
+                    max_pos = int(val)
+                elif field == "max_trades":
+                    max_tr = None if val == "none" else int(val)
+                elif field == "sl_tf":
+                    sl_tf = None if val == "none" else val.lower()
+                elif field == "tp_tf":
+                    tp_tf = None if val == "none" else val.lower()
+                elif field == "htf":
+                    await self._safe_edit_message(
+                        query,
+                        text=f"📈 <b>Choisir le timeframe supérieur (HTF) pour {slot_id} :</b>",
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.htf_choices_menu(slot_id),
+                    )
+                elif field == "ltf":
+                    await self._safe_edit_message(
+                        query,
+                        text=f"📉 <b>Choisir le timeframe inférieur (LTF) pour {slot_id} :</b>",
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.ltf_choices_menu(slot_id),
+                    )
+                elif field == "paper_capital":
+                    self._pending_input[str(user_id)] = {"slot_id": slot_id, "field": "paper_capital"}
+                    await self._safe_edit_message(
+                        query,
+                        text=(
+                            f"🏦 <b>Capital initial Paper pour {slot_id} :</b>\n"
+                            "Choisissez un montant ou envoyez un montant libre en USDT (ex. <code>1500</code>).\n"
+                            "<i>Un compte déjà initialisé conserve son solde et son historique.</i>"
+                        ),
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.paper_initial_capital_choices_menu(slot_id),
+                    )
+                elif field == "tp_sl_mode":
+                    chosen_mode = val.strip().upper()
+                    tp_sl_mode = chosen_mode
+                    if chosen_mode == "FIXED":
+                        be_enabled = False
+                        trail_enabled = False
+                        dsl = False
+                        dtp = False
+                    elif chosen_mode == "DYNAMIC":
+                        be_enabled = True
+                        trail_enabled = True
+                        dsl = True
+                        dtp = False  # D1 : Dynamic TP désactivé par défaut
+
+                executed_count = await self._count_executed_trades_for_slot(slot)
 
                 try:
-                    chosen_tf = validate_timeframe(val)
-                except (ValueError, TypeError):
-                    chosen_tf = ""
-                if not chosen_tf or chosen_tf not in TIMEFRAME_TO_BAR:
-                    executed_count = await self._count_executed_trades_for_slot(slot)
+                    draft_config = SlotConfig(
+                        asset_symbol=asset_sym,
+                        strategy=strat,
+                        strategy_timeframe_profile=strat_tf,
+                        timeframe_roles=tf_roles,
+                        execution_mode=mode,
+                        capital_max=cap,
+                        risk_type=r_type,
+                        risk_max=r_val,
+                        leverage_max=lev,
+                        max_positions=max_pos,
+                        max_trades=max_tr,
+                        dynamic_stop_loss_enabled=dsl,
+                        dynamic_take_profit_enabled=dtp,
+                        stop_loss_monitor_timeframe=sl_tf,
+                        take_profit_monitor_timeframe=tp_tf,
+                        tp_sl_mode=tp_sl_mode,
+                        break_even_enabled=be_enabled,
+                        trailing_stop_enabled=trail_enabled,
+                        paper_initial_capital=paper_init_cap,
+                    )
+                    self._drafts[draft_key] = draft_config
+                    is_live = slot.trading_mode == TradingEnvironment.LIVE
+                    summary_text = self._format_slot_display(
+                        slot=slot,
+                        config=draft_config,
+                        is_draft=True,
+                        executed_count=executed_count,
+                    )
+                    await self._safe_edit_message(
+                        query,
+                        text=summary_text + "\n❓ <b>Confirmer la sauvegarde ?</b>",
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.confirmation_menu(slot_id, is_live=is_live),
+                    )
+                except Exception as e:
                     err_text = self._format_slot_display(
                         slot=slot,
                         config=current_config,
-                        error_msg=f"Timeframe '{val}' non supporté par OKX.",
+                        error_msg=str(e),
                         executed_count=executed_count,
                     )
                     await self._safe_edit_message(
@@ -1113,181 +1454,6 @@ class ConfigCommands:
                         parse_mode="HTML",
                         reply_markup=TelegramMenus.slot_details_menu(slot_id),
                     )
-                    return
-
-                cur_htf = (
-                    current_config.timeframe_roles.get("context")
-                    if current_config.timeframe_roles is not None
-                    else current_config.strategy_timeframe_profile.htf
-                )
-                cur_ltf = (
-                    current_config.timeframe_roles.get("entry")
-                    if current_config.timeframe_roles is not None
-                    else current_config.strategy_timeframe_profile.ltf
-                )
-                new_htf = chosen_tf if field == "htf" else cur_htf
-                new_ltf = chosen_tf if field == "ltf" else cur_ltf
-
-                if TIMEFRAME_MINUTES[new_htf] <= TIMEFRAME_MINUTES[new_ltf]:
-                    executed_count = await self._count_executed_trades_for_slot(slot)
-                    err_text = self._format_slot_display(
-                        slot=slot,
-                        config=current_config,
-                        error_msg=(
-                            f"Combinaison invalide : HTF ({new_htf.upper()}) doit être "
-                            f"strictement supérieur à LTF ({new_ltf.upper()})."
-                        ),
-                        executed_count=executed_count,
-                    )
-                    await self._safe_edit_message(
-                        query,
-                        text=err_text,
-                        parse_mode="HTML",
-                        reply_markup=TelegramMenus.slot_details_menu(slot_id),
-                    )
-                    return
-
-                tf_roles = TimeframeRoleConfig(
-                    roles={
-                        "context": new_htf,
-                        "liquidity": new_ltf,
-                        "structure": new_ltf,
-                        "entry": new_ltf,
-                    },
-                    trigger_role="entry",
-                )
-                strat_tf = None
-            elif field == "mode":
-                mode = TradingMode(val)
-            elif field == "capital":
-                cap = float(val)
-            elif field == "htf":
-                await self._safe_edit_message(
-                    query,
-                    text=f"📈 <b>Choisir le timeframe supérieur (HTF) pour {slot_id} :</b>",
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.htf_choices_menu(slot_id),
-                )
-            elif field == "ltf":
-                await self._safe_edit_message(
-                    query,
-                    text=f"📉 <b>Choisir le timeframe inférieur (LTF) pour {slot_id} :</b>",
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.ltf_choices_menu(slot_id),
-                )
-            elif field == "paper_capital":
-                parsed_pc = float(val)
-                if not math.isfinite(parsed_pc) or parsed_pc <= 0:
-                    raise ValueError("Le capital initial Paper doit être un nombre fini strictement positif.")
-                paper_init_cap = parsed_pc
-                self._pending_input.pop(str(user_id), None)
-            elif field == "risk_type":
-                r_type = RiskType(val)
-                # Réajuster par défaut à une valeur standard valide pour le type
-                r_val = 10.0 if r_type == RiskType.FIXED else 1.0
-            elif field == "risk_val":
-                r_val = float(val)
-            elif field == "leverage":
-                lev = int(val)
-            elif field == "max_pos":
-                max_pos = int(val)
-            elif field == "max_trades":
-                max_tr = None if val == "none" else int(val)
-            elif field == "sl_tf":
-                sl_tf = None if val == "none" else val.lower()
-            elif field == "tp_tf":
-                tp_tf = None if val == "none" else val.lower()
-            elif field == "htf":
-                await self._safe_edit_message(
-                    query,
-                    text=f"📈 <b>Choisir le timeframe supérieur (HTF) pour {slot_id} :</b>",
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.htf_choices_menu(slot_id),
-                )
-            elif field == "ltf":
-                await self._safe_edit_message(
-                    query,
-                    text=f"📉 <b>Choisir le timeframe inférieur (LTF) pour {slot_id} :</b>",
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.ltf_choices_menu(slot_id),
-                )
-            elif field == "paper_capital":
-                self._pending_input[str(user_id)] = {"slot_id": slot_id, "field": "paper_capital"}
-                await self._safe_edit_message(
-                    query,
-                    text=(
-                        f"🏦 <b>Capital initial Paper pour {slot_id} :</b>\n"
-                        "Choisissez un montant ou envoyez un montant libre en USDT (ex. <code>1500</code>).\n"
-                        "<i>Un compte déjà initialisé conserve son solde et son historique.</i>"
-                    ),
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.paper_initial_capital_choices_menu(slot_id),
-                )
-            elif field == "tp_sl_mode":
-                chosen_mode = val.strip().upper()
-                tp_sl_mode = chosen_mode
-                if chosen_mode == "FIXED":
-                    be_enabled = False
-                    trail_enabled = False
-                    dsl = False
-                    dtp = False
-                elif chosen_mode == "DYNAMIC":
-                    be_enabled = True
-                    trail_enabled = True
-                    dsl = True
-                    dtp = False  # D1 : Dynamic TP désactivé par défaut
-
-            executed_count = await self._count_executed_trades_for_slot(slot)
-
-            try:
-                draft_config = SlotConfig(
-                    asset_symbol=asset_sym,
-                    strategy=strat,
-                    strategy_timeframe_profile=strat_tf,
-                    timeframe_roles=tf_roles,
-                    execution_mode=mode,
-                    capital_max=cap,
-                    risk_type=r_type,
-                    risk_max=r_val,
-                    leverage_max=lev,
-                    max_positions=max_pos,
-                    max_trades=max_tr,
-                    dynamic_stop_loss_enabled=dsl,
-                    dynamic_take_profit_enabled=dtp,
-                    stop_loss_monitor_timeframe=sl_tf,
-                    take_profit_monitor_timeframe=tp_tf,
-                    tp_sl_mode=tp_sl_mode,
-                    break_even_enabled=be_enabled,
-                    trailing_stop_enabled=trail_enabled,
-                    paper_initial_capital=paper_init_cap,
-                )
-                self._drafts[draft_key] = draft_config
-                is_live = slot.trading_mode == TradingEnvironment.LIVE
-                summary_text = self._format_slot_display(
-                    slot=slot,
-                    config=draft_config,
-                    is_draft=True,
-                    executed_count=executed_count,
-                )
-                await self._safe_edit_message(
-                    query,
-                    text=summary_text + "\n❓ <b>Confirmer la sauvegarde ?</b>",
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.confirmation_menu(slot_id, is_live=is_live),
-                )
-            except Exception as e:
-                err_text = self._format_slot_display(
-                    slot=slot,
-                    config=current_config,
-                    error_msg=str(e),
-                    executed_count=executed_count,
-                )
-                await self._safe_edit_message(
-                    query,
-                    text=err_text,
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.slot_details_menu(slot_id),
-                )
             return
 
         # 6. Sauvegarde confirmée : cfg_save:<slot_id>
@@ -1295,113 +1461,126 @@ class ConfigCommands:
             slot_id = data.split(":", 1)[1]
             slot = get_slot(slot_id)
             draft_key = self._get_draft_key(user_id, slot_id)
-            draft_config = self._drafts.get(draft_key)
 
-            if draft_config is None:
-                draft_config = await self._get_or_init_slot_config(slot)
+            async with self._get_slot_lock(slot_id):
+                draft_config = self._drafts.get(draft_key)
+                if draft_config is None:
+                    draft_config = await self._get_or_init_slot_config(slot)
 
-            try:
-                # 1. Écriture dans SQLite local
-                await self._repository.update(slot=slot, config=draft_config)
-                # 2. Nettoyage du brouillon en mémoire
-                self._drafts.pop(draft_key, None)
-                # 3. Relecture réelle depuis SQLite local
-                reloaded = await self._repository.get(slot=slot)
-                if reloaded is None:
-                    reloaded = draft_config
+                try:
+                    # 1. Écriture dans SQLite local
+                    await self._repository.update(slot=slot, config=draft_config)
+                    # 2. Nettoyage du brouillon en mémoire
+                    self._drafts.pop(draft_key, None)
+                    # 3. Relecture réelle depuis SQLite local
+                    reloaded = await self._repository.get(slot=slot)
+                    if reloaded is None:
+                        reloaded = draft_config
 
-                # 3bis. Initialisation idempotente du compte virtuel paper:<slot_id> (jamais de réinitialisation)
-                paper_notice = ""
-                if (
-                    slot.trading_mode == TradingEnvironment.PAPER
-                    and reloaded.paper_initial_capital is not None
-                    and self._orchestrator is not None
-                ):
-                    paper_engine = getattr(self._orchestrator, "_paper_engine", None)
-                    paper_repo = getattr(paper_engine, "_repository", None) if paper_engine is not None else None
-                    if paper_repo is not None and hasattr(paper_repo, "configure_slot_balance_async"):
-                        existing_bal = getattr(paper_repo, "_slot_balances", {})
-                        existed_before = slot.slot_id in existing_bal
-                        await paper_repo.configure_slot_balance_async(
-                            slot.slot_id,
-                            reloaded.paper_initial_capital,
-                        )
-                        if existed_before:
-                            paper_notice = (
-                                f"\nℹ️ <i>Compte <code>paper:{slot.slot_id}</code> déjà initialisé : "
-                                "solde et historique conservés (non réinitialisés).</i>\n"
+                    # 3bis. Initialisation idempotente du compte virtuel paper:<slot_id> (jamais de réinitialisation)
+                    paper_notice = ""
+                    if (
+                        slot.trading_mode == TradingEnvironment.PAPER
+                        and reloaded.paper_initial_capital is not None
+                        and self._orchestrator is not None
+                    ):
+                        paper_engine = getattr(self._orchestrator, "_paper_engine", None)
+                        paper_repo = getattr(paper_engine, "_repository", None) if paper_engine is not None else None
+                        if paper_repo is not None and hasattr(paper_repo, "configure_slot_balance_async"):
+                            existing_bal = getattr(paper_repo, "_slot_balances", {})
+                            existed_before = slot.slot_id in existing_bal
+                            await paper_repo.configure_slot_balance_async(
+                                slot.slot_id,
+                                reloaded.paper_initial_capital,
                             )
-                        else:
-                            paper_notice = (
-                                f"\n✅ <i>Compte <code>paper:{slot.slot_id}</code> initialisé à "
-                                f"{reloaded.paper_initial_capital:g} USDT.</i>\n"
+                            if existed_before:
+                                paper_notice = (
+                                    f"\nℹ️ <i>Compte <code>paper:{slot.slot_id}</code> déjà initialisé : "
+                                    "solde et historique conservés (non réinitialisés).</i>\n"
+                                )
+                            else:
+                                paper_notice = (
+                                    f"\n✅ <i>Compte <code>paper:{slot.slot_id}</code> initialisé à "
+                                    f"{reloaded.paper_initial_capital:g} USDT.</i>\n"
+                                )
+
+                    # 4. Actualisation immédiate du runtime SlotOrchestrator (en mémoire)
+                    if self._orchestrator is not None:
+                        try:
+                            await self._orchestrator.reload_slot_config(slot_id, config=reloaded)
+                        except Exception as orch_err:
+                            logger.warning(
+                                f"Telegram cfg_save : impossible d'actualiser l'orchestrateur pour {slot_id} ({orch_err})"
                             )
 
-                # 4. Actualisation à chaud du runtime SlotOrchestrator et des abonnements WebSocket
-                if self._orchestrator is not None:
-                    try:
-                        await self._orchestrator.reload_slot_config(slot_id, config=reloaded)
-                    except Exception as orch_err:
-                        logger.warning(
-                            f"Telegram cfg_save : impossible d'actualiser l'orchestrateur pour {slot_id} ({orch_err})"
-                        )
-
-                if self._registry is not None:
-                    try:
-                        self._registry.update_slot(slot, reloaded)
-                        if self._spot_ws is not None and self._spot_ws.is_connected:
-                            await self._spot_ws.sync_subscriptions()
-                        if self._futures_ws is not None and self._futures_ws.is_connected:
-                            await self._futures_ws.sync_subscriptions()
-                    except Exception as reg_err:
-                        logger.warning(
-                            f"Telegram cfg_save : impossible d'actualiser le registre de flux pour {slot_id} ({reg_err})"
-                        )
-
-                # 4bis. Reconfiguration à chaud du MarketStrategyWorker (reverse index, warm-up ciblé, readiness check)
-                if self._worker is not None:
-                    try:
-                        await self._worker.reconfigure_slot(slot, reloaded)
-                    except Exception as worker_err:
-                        logger.warning(
-                            f"Telegram cfg_save : impossible de reconfigurer le worker pour {slot_id} ({worker_err})"
-                        )
-
-                executed_count = await self._count_executed_trades_for_slot(slot)
-                saved_text = (
-                    "✅ <b>CONFIGURATION ENREGISTRÉE AVEC SUCCÈS DANS SQLITE !</b>\n"
-                    + paper_notice
-                    + "\n"
-                    + self._format_slot_display(
-                        slot=slot,
-                        config=reloaded,
-                        is_draft=False,
-                        executed_count=executed_count,
+                    executed_count = await self._count_executed_trades_for_slot(slot)
+                    needs_bg_sync = any(
+                        comp is not None for comp in (self._registry, self._worker)
                     )
-                )
-                await self._safe_edit_message(
-                    query,
-                    text=saved_text,
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.slot_details_menu(slot_id),
-                )
-            except Exception as exc:
-                executed_count = await self._count_executed_trades_for_slot(slot)
-                err_text = (
-                    f"❌ <b>Erreur lors de l'enregistrement dans SQLite :</b> {exc}\n\n"
-                    + self._format_slot_display(
-                        slot=slot,
-                        config=draft_config,
-                        is_draft=True,
-                        executed_count=executed_count,
+
+                    # 5. Confirmation immédiate sans attendre le warm-up REST OKX ni la reconfiguration worker
+                    if needs_bg_sync:
+                        saved_text = (
+                            "💾 <b>CONFIGURATION ENREGISTRÉE — SYNCHRONISATION OKX EN COURS…</b>\n"
+                            "<i>Les flux marché et le worker sont en cours de mise à jour.</i>\n"
+                            + paper_notice
+                            + "\n"
+                            + self._format_slot_display(
+                                slot=slot,
+                                config=reloaded,
+                                is_draft=False,
+                                executed_count=executed_count,
+                            )
+                        )
+                    else:
+                        saved_text = (
+                            "✅ <b>CONFIGURATION ENREGISTRÉE AVEC SUCCÈS DANS SQLITE !</b>\n"
+                            + paper_notice
+                            + "\n"
+                            + self._format_slot_display(
+                                slot=slot,
+                                config=reloaded,
+                                is_draft=False,
+                                executed_count=executed_count,
+                            )
+                        )
+                    await self._safe_edit_message(
+                        query,
+                        text=saved_text,
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.slot_details_menu(slot_id),
                     )
-                )
-                await self._safe_edit_message(
-                    query,
-                    text=err_text,
-                    parse_mode="HTML",
-                    reply_markup=TelegramMenus.confirmation_menu(slot_id),
-                )
+
+                    # 6. Synchronisation OKX & reconfiguration worker en tâche de fond dédiée
+                    if needs_bg_sync:
+                        sync_task = asyncio.create_task(
+                            self._background_sync_slot(
+                                slot=slot,
+                                reloaded=reloaded,
+                                query=query,
+                                paper_notice=paper_notice,
+                                executed_count=executed_count,
+                            )
+                        )
+                        self._sync_tasks.add(sync_task)
+                        sync_task.add_done_callback(self._sync_tasks.discard)
+                except Exception as exc:
+                    executed_count = await self._count_executed_trades_for_slot(slot)
+                    err_text = (
+                        f"❌ <b>Erreur lors de l'enregistrement dans SQLite :</b> {exc}\n\n"
+                        + self._format_slot_display(
+                            slot=slot,
+                            config=draft_config,
+                            is_draft=True,
+                            executed_count=executed_count,
+                        )
+                    )
+                    await self._safe_edit_message(
+                        query,
+                        text=err_text,
+                        parse_mode="HTML",
+                        reply_markup=TelegramMenus.confirmation_menu(slot_id),
+                    )
             return
 
         # 7. Annulation : cfg_cancel:<slot_id>
@@ -1409,27 +1588,28 @@ class ConfigCommands:
             slot_id = data.split(":", 1)[1]
             slot = get_slot(slot_id)
             draft_key = self._get_draft_key(user_id, slot_id)
-            # Abandon des modifications temporaires
-            self._drafts.pop(draft_key, None)
-            # Relecture directe de la configuration existante dans SQLite local
-            original_config = await self._get_or_init_slot_config(slot)
+            async with self._get_slot_lock(slot_id):
+                # Abandon des modifications temporaires
+                self._drafts.pop(draft_key, None)
+                # Relecture directe de la configuration existante dans SQLite local
+                original_config = await self._get_or_init_slot_config(slot)
 
-            executed_count = await self._count_executed_trades_for_slot(slot)
-            cancel_text = (
-                "↩️ <b>Modifications annulées. Configuration originale conservée :</b>\n\n"
-                + self._format_slot_display(
-                    slot=slot,
-                    config=original_config,
-                    is_draft=False,
-                    executed_count=executed_count,
+                executed_count = await self._count_executed_trades_for_slot(slot)
+                cancel_text = (
+                    "↩️ <b>Modifications annulées. Configuration originale conservée :</b>\n\n"
+                    + self._format_slot_display(
+                        slot=slot,
+                        config=original_config,
+                        is_draft=False,
+                        executed_count=executed_count,
+                    )
                 )
-            )
-            await self._safe_edit_message(
-                query,
-                text=cancel_text,
-                parse_mode="HTML",
-                reply_markup=TelegramMenus.slot_details_menu(slot_id),
-            )
+                await self._safe_edit_message(
+                    query,
+                    text=cancel_text,
+                    parse_mode="HTML",
+                    reply_markup=TelegramMenus.slot_details_menu(slot_id),
+                )
             return
 
     # Méthodes de redirection pour commandes textuelles directes

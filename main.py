@@ -562,7 +562,17 @@ async def main() -> None:
             logger.info("Arrêt des services...")
             shutdown_steps: list[tuple[str, Any, str]] = [
                 ("Arrêt du serveur HTTP de santé", health_server, "stop"),
-                ("Arrêt de Telegram", telegram_bot, "stop"),
+                (
+                    "Arrêt réception et drainage des callbacks Telegram",
+                    telegram_bot,
+                    "stop_accepting_updates",
+                ),
+                (
+                    "Attente des synchronisations de configuration en arrière-plan",
+                    command_manager,
+                    "wait_for_background_syncs",
+                ),
+                ("Arrêt complet de Telegram (Application & HTTPX)", telegram_bot, "stop"),
                 (
                     "Arrêt du AdvancedPersistenceWorker",
                     advanced_persistence_worker,
